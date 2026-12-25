@@ -98,6 +98,24 @@ MUTANTS = [
         '.replacingOccurrences(of: "=", with: "")',
         '.replacingOccurrences(of: "=", with: "=")',
     ),
+    (
+        "EngineBridge: disable .device_id fallback",
+        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "if deviceID == nil || deviceID?.isEmpty == true {",
+        "if false {",
+    ),
+    (
+        "EngineBridge: disable stale soloist.pid cleanup",
+        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "Self.terminateStaleSoloistIfNeeded(dataDir: configuration.dataDir)",
+        "// MUTATED: skipped stale soloist cleanup",
+    ),
+    (
+        "Popover: reset position to 0 when playback_changed omits position",
+        "Sources/PicoSpot/UI/PopoverViewController.swift",
+        "        if let positionMs {\n            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)",
+        "        currentPositionMs = positionMs ?? 0\n        if let positionMs {\n            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)",
+    ),
 ]
 
 killed = 0

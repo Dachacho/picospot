@@ -225,6 +225,78 @@ import Testing
         #expect(kill(pid, 0) != 0)
     }
 
+    @Test func staleSoloistProcessIsTerminatedBeforeLaunch() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("picospot-orphan-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = root.appendingPathComponent("data", isDirectory: true)
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        // Compile a tiny valid ad-hoc signed Mach-O executable literally named
+        // `soloist` so Darwin `proc_pidpath` resolves its lastPathComponent as "soloist".
+        let orphanSource = root.appendingPathComponent("soloist.c")
+        let orphanBinary = root.appendingPathComponent("soloist")
+        let dummyLauncher = root.appendingPathComponent("dummy_soloist")
+        try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(
+            to: orphanSource,
+            atomically: true,
+            encoding: .utf8
+        )
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = [orphanSource.path, "-o", orphanBinary.path]
+        try cc.run()
+        cc.waitUntilExit()
+        #expect(cc.terminationStatus == 0)
+
+        let orphan = Process()
+        orphan.executableURL = orphanBinary
+        try orphan.run()
+        let orphanPID = orphan.processIdentifier
+        defer {
+            if orphan.isRunning {
+                kill(orphanPID, SIGKILL)
+                orphan.waitUntilExit()
+            }
+        }
+        // Confirm the orphan stays genuinely alive before EngineBridge starts.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(orphan.isRunning)
+
+        try "\(orphanPID)\n".write(
+            to: dataDir.appendingPathComponent("soloist.pid"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let exitImmediately = "#!/bin/sh\nexit 0\n"
+        try exitImmediately.write(to: dummyLauncher, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dummyLauncher.path)
+
+        let config = EngineConfiguration(
+            deviceName: "PicoSpotOrphanTest",
+            dataDir: dataDir.path,
+            cacheDir: cacheDir.path,
+            initialVolume: 52428,
+            binaryURL: dummyLauncher
+        )
+        let bridge = EngineBridge(configuration: config, onEvent: { _ in })
+        defer { bridge.shutdown() }
+
+        bridge.start(apiKey: nil)
+
+        // Bounded check (do not hang 30s if cleanup is broken).
+        let deadline = Date().addingTimeInterval(1.5)
+        while orphan.isRunning && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        // Orphaned `soloist` must have been terminated before launch.
+        #expect(!orphan.isRunning)
+    }
+
     private static func pyString(_ value: String) -> String {
         let escaped = value
             .replacingOccurrences(of: "\\", with: "\\\\")

@@ -939,6 +939,28 @@ final class PopoverViewController: NSViewController {
         activateRow(row)
     }
 
+    // MARK: Testing hooks (internal, zero runtime overhead)
+
+    var debugStatusText: String { statusLabel.stringValue }
+    var debugIsStatusHidden: Bool { statusLabel.isHidden }
+    var debugCurrentPositionMs: UInt32 { currentPositionMs }
+    var debugIsInPlaylistDetail: Bool { playlistDetail != nil }
+    var debugRowCount: Int { rows.count }
+
+    func debugSetSearchText(_ text: String) {
+        searchField.stringValue = text
+        controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: searchField))
+    }
+
+    func debugEnterPlaylist(_ playlist: SpotifyPlaylist) {
+        enterPlaylist(playlist)
+    }
+
+    @discardableResult
+    func debugHandleKeyDown(_ event: NSEvent) -> NSEvent? {
+        handleKeyDown(event)
+    }
+
     // MARK: Keyboard monitor (popover-scoped, no Accessibility permission)
 
     private func installKeyMonitor() {

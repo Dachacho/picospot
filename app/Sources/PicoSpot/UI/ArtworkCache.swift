@@ -24,11 +24,15 @@ final class ArtworkCache {
     private var cacheEpoch = 0
     private var protectedKey: String?
 
-    init() {
-        let config = URLSessionConfiguration.default
-        config.urlCache = URLCache(memoryCapacity: 512 * 1024, diskCapacity: 0)
-        config.requestCachePolicy = .returnCacheDataElseLoad
-        self.session = URLSession(configuration: config)
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.urlCache = URLCache(memoryCapacity: 512 * 1024, diskCapacity: 0)
+            config.requestCachePolicy = .returnCacheDataElseLoad
+            self.session = URLSession(configuration: config)
+        }
     }
 
     var count: Int { entries.count }
