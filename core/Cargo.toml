@@ -9,10 +9,22 @@ name = "picospot_core"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-# Workers implementing T1: pin compatible librespot-core, librespot-playback
-# (default-features = false, features = ["rodio-backend"]), librespot-connect,
-# librespot-metadata, and tokio (features = ["rt-multi-thread", "sync", "time"]).
-# See specs/02-rust-engine.md for strict dependency and thread-pool rules.
+librespot-core = "0.8.0"
+librespot-playback = { version = "0.8.0", default-features = false }
+librespot-connect = "0.8.0"
+librespot-metadata = "0.8.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+# librespot-core 0.8's build script uses vergen-gitcl 1.0 which is incompatible
+# with vergen 9.1.x (vergen-lib 9.x). Pin the matching 9.0.x line so cargo
+# unifies the transitive build dependency.
+[build-dependencies]
+vergen = "=9.0.6"
+
+# `vergen` is pinned only to keep librespot-core's build script on a compatible
+# transitive version; this crate itself does not use it in a build script.
+[lints.cargo]
+unused_dependencies = "allow"
 
 [profile.release]
 opt-level = "z"
