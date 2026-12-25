@@ -67,6 +67,25 @@ struct KeychainStore: Sendable {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
+    /// Removes credentials written by the retired dual-token streaming flow.
+    func purgeLegacyStreamingKeys() {
+        var dict = loadAll()
+        let legacyKeys = [
+            "streaming_access_token",
+            "streaming_refresh_token",
+            "streaming_token_expires_at",
+        ]
+        guard legacyKeys.contains(where: { dict[$0] != nil }) else { return }
+        for key in legacyKeys {
+            dict.removeValue(forKey: key)
+        }
+        if dict.isEmpty {
+            try? FileManager.default.removeItem(at: fileURL)
+        } else {
+            try? writeAll(dict)
+        }
+    }
+
     private func loadAll() -> [String: String] {
         guard let data = try? Data(contentsOf: fileURL),
               let dict = try? JSONDecoder().decode([String: String].self, from: data) else {

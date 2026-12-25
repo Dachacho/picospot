@@ -127,14 +127,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: Auth / Soloist Startup
 
     private func bootstrapAuth() async {
-        if let storedClientID = await auth.storedClientID(),
-           storedClientID == OAuthPKCEClient.defaultClientID {
-            forceSignOut(
-                message: "Spotify rate-limits the shared Client ID. Paste your own Client ID and Soloist API Key below.",
-                preserveClientID: false
-            )
-            return
-        }
         if await auth.hasCredentials() {
             isSignedIn = true
             statusBar.setSignedIn(true)

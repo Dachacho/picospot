@@ -146,7 +146,6 @@ final class OnboardingViewController: NSViewController {
     }
 
     func prefillClientID(_ clientID: String) {
-        guard clientID != OAuthPKCEClient.defaultClientID else { return }
         if clientIDField.stringValue.isEmpty {
             clientIDField.stringValue = clientID
         }
@@ -179,10 +178,6 @@ final class OnboardingViewController: NSViewController {
         guard !enteredClientID.isEmpty else {
             showError("Please paste your Spotify Developer Client ID first.")
             focusClientID()
-            return
-        }
-        guard enteredClientID != OAuthPKCEClient.defaultClientID else {
-            showError("The shared librespot Client ID is rate-limited by Spotify. Please use your own Client ID from the Spotify Developer Dashboard.")
             return
         }
         let enteredKey = soloistKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)

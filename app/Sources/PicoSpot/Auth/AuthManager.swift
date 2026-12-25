@@ -17,6 +17,8 @@ actor AuthManager {
         self.keychain = keychain
         self.oauth = oauth
 
+        keychain.purgeLegacyStreamingKeys()
+
         self.clientID = keychain.read(.clientID)
         self.accessToken = keychain.read(.accessToken)
         self.refreshToken = keychain.read(.refreshToken)

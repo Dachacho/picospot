@@ -68,7 +68,6 @@ import Testing
         let scopes = (items["scope"] ?? "").split(separator: " ").map(String.init)
         #expect(
             Set(scopes) == Set([
-                "streaming",
                 "user-read-playback-state",
                 "user-modify-playback-state",
                 "user-read-currently-playing",
@@ -84,11 +83,11 @@ import Testing
         let encoded = OAuthPKCEClient.formEncoded([
             "grant_type": "authorization_code",
             "code": "a b+c/d",
-            "redirect_uri": "http://127.0.0.1:8888/callback",
+            "redirect_uri": "http://127.0.0.1:8898/login",
         ])
         #expect(
             encoded
-                == "code=a%20b%2Bc%2Fd&grant_type=authorization_code&redirect_uri=http%3A%2F%2F127.0.0.1%3A8888%2Fcallback"
+                == "code=a%20b%2Bc%2Fd&grant_type=authorization_code&redirect_uri=http%3A%2F%2F127.0.0.1%3A8898%2Flogin"
         )
     }
 }

@@ -3,7 +3,7 @@
 **The lightest standalone native macOS Spotify client.**
 
 No Electron. No WebView. No SwiftUI. No official Spotify desktop app running in the background.
-Pure **AppKit (Swift)** frontend + embedded **Rust `librespot`** audio & Spotify Connect engine linked via a single C FFI static library.
+Pure **AppKit (Swift)** frontend + headless **Spotify Soloist** audio engine driven over a local loopback WebSocket.
 
 ## Target Performance Budget
 
@@ -18,18 +18,19 @@ Pure **AppKit (Swift)** frontend + embedded **Rust `librespot`** audio & Spotify
 
 ## Prerequisites (macOS Apple Silicon / macOS 15+)
 
-- **Spotify Premium** account (required by `librespot` and Spotify's 2026 Personal Tier API).
-- **BYO Spotify Developer Client ID** from [developer.spotify.com](https://developer.spotify.com/dashboard) with Redirect URI `http://127.0.0.1:8888/callback` (entered once in PicoSpot's setup view; stored in macOS Keychain).
+- **Spotify Premium** account (required by Spotify Soloist and Spotify's 2026 Personal Tier API).
+- **BYO Spotify Developer Client ID** from [developer.spotify.com](https://developer.spotify.com/dashboard) with Redirect URI `http://127.0.0.1:8898/login` (entered once in PicoSpot's setup view; stored in `~/Library/Application Support/PicoSpot/credentials.json`).
+- **Spotify Soloist API Key** generated from the Spotify Developer Dashboard (entered once in setup; stored alongside the credentials).
+- **Spotify Soloist binary** available at any of:
+  - `~/Library/Application Support/PicoSpot/bin/soloist`
+  - `Contents/Resources/soloist` inside the app bundle
+  - `/opt/homebrew/bin/soloist`, `/usr/local/bin/soloist`, or `~/.local/bin/soloist`
 - **Xcode Command Line Tools / Swift 6+** (`/usr/bin/swift`).
-- **Rust toolchain (`rustup`)**:
-  ```bash
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-  ```
 
 ## Architecture
 
-- **`core/`** — Embedded Rust `librespot` audio & Spotify Connect static library (`libpicospot_core.a`) exposing a C ABI in `core/include/picospot_core.h`.
-- **`app/`** — Pure AppKit Swift 6 macOS menu bar app (`LSUIElement`, Carbon global hotkey, `MPRemoteCommandCenter`, Keychain, `URLSession` Web API).
+- **`app/`** — Pure AppKit Swift 6 macOS menu bar app (`LSUIElement`, Carbon global hotkey, `MPRemoteCommandCenter`, credential store, `URLSession` Web API).
+  - `EngineBridge` launches the local headless `soloist` process with `-w 127.0.0.1:0`, waits for its `ws.port` file, and drives playback over Soloist's local WebSocket JSON protocol.
 - **`scripts/`** — Release `.app` packager (`build.sh`) and RAM/CPU/footprint benchmark script (`bench.sh`).
 
 ## Build & Benchmark

@@ -59,18 +59,12 @@ struct OAuthTokenResponse: Codable, Sendable, Equatable {
 
 /// OAuth 2.0 Authorization Code Flow with PKCE (S256) and loopback redirect.
 struct OAuthPKCEClient: Sendable {
-    static let defaultClientID = "65b708073fc0480ea92a077233ca87bd"
     static let redirectURI = "http://127.0.0.1:8898/login"
     static let callbackPort: NWEndpoint.Port = 8898
     static let authorizeEndpoint = "https://accounts.spotify.com/authorize"
     static let tokenEndpoint = "https://accounts.spotify.com/api/token"
 
-    static let streamingScopes: [String] = [
-        "streaming",
-    ]
-
     static let scopes: [String] = [
-        "streaming",
         "user-read-playback-state",
         "user-modify-playback-state",
         "user-read-currently-playing",
