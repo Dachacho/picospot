@@ -15,7 +15,7 @@ use librespot_core::cache::Cache;
 use librespot_core::config::DeviceType;
 use librespot_core::{Session, SessionConfig, SpotifyUri};
 use librespot_metadata::audio::{AudioItem, UniqueFields};
-use librespot_playback::config::{Bitrate, PlayerConfig};
+use librespot_playback::config::{Bitrate, PlayerConfig, VolumeCtrl};
 use librespot_playback::mixer::softmixer::SoftMixer;
 use librespot_playback::mixer::{Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEvent, PlayerEventChannel};
@@ -175,6 +175,9 @@ pub async fn run_actor(
                     }
                     Some(EngineCommand::PlayUri(uri)) => {
                         if let Some(session) = active.as_ref() {
+                            if let Err(err) = session.spirc.activate() {
+                                log::warn!("spirc.activate() before load failed: {err}");
+                            }
                             match SpotifyUri::from_uri(&uri) {
                                 Ok(SpotifyUri::Track { .. }) => {
                                     let request = LoadRequest::from_tracks(
@@ -409,8 +412,12 @@ async fn build_session(
     let session = Session::new(session_config, cache);
     let credentials = Credentials::with_access_token(token);
 
+    let mixer_config = MixerConfig {
+        volume_ctrl: VolumeCtrl::Log(35.0),
+        ..Default::default()
+    };
     let mixer: Arc<dyn Mixer> = Arc::new(
-        SoftMixer::open(MixerConfig::default()).map_err(|e| format!("Mixer init failed: {e}"))?,
+        SoftMixer::open(mixer_config).map_err(|e| format!("Mixer init failed: {e}"))?,
     );
 
     let player_config = PlayerConfig {

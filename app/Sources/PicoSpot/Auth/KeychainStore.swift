@@ -28,9 +28,7 @@ struct KeychainStore: Sendable {
         case accessToken = "access_token"
         case refreshToken = "refresh_token"
         case tokenExpiresAt = "token_expires_at"
-        case streamingAccessToken = "streaming_access_token"
-        case streamingRefreshToken = "streaming_refresh_token"
-        case streamingTokenExpiresAt = "streaming_token_expires_at"
+        case soloistAPIKey = "soloist_api_key"
     }
 
     let service: String

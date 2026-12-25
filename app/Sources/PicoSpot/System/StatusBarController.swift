@@ -3,12 +3,14 @@ import AppKit
 @MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     var onTogglePopover: (() -> Void)?
+    var onSetSoloistKey: (() -> Void)?
     var onSignOut: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let titleToggleItem = NSMenuItem()
+    private let soloistKeyItem = NSMenuItem()
     private let signOutItem = NSMenuItem()
     private var currentNowPlayingText: String?
     private(set) var showsTrackTitle: Bool
@@ -51,6 +53,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         titleToggleItem.target = self
         titleToggleItem.action = #selector(toggleTitleAction)
         menu.addItem(titleToggleItem)
+
+        soloistKeyItem.title = "Set Soloist API Key…"
+        soloistKeyItem.target = self
+        soloistKeyItem.action = #selector(setSoloistKeyAction)
+        menu.addItem(soloistKeyItem)
 
         menu.addItem(.separator())
 
@@ -139,6 +146,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         UserDefaults.standard.set(showsTrackTitle, forKey: Self.titlePreferenceKey)
         updateMenuStates()
         applyTitle()
+    }
+
+    @objc private func setSoloistKeyAction() {
+        onSetSoloistKey?()
     }
 
     @objc private func signOutAction() {

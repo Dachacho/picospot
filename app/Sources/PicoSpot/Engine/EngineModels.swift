@@ -1,16 +1,24 @@
 import Foundation
-import CPicoSpotCore
 
 struct EngineConfiguration: Sendable, Equatable {
     var deviceName: String
-    var cacheDir: String?
+    var dataDir: String
+    var cacheDir: String
     var initialVolume: UInt16
 
-    static let `default` = EngineConfiguration(
-        deviceName: "PicoSpot",
-        cacheDir: nil,
-        initialVolume: 32768
-    )
+    static var `default`: EngineConfiguration {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches")
+        return EngineConfiguration(
+            deviceName: "PicoSpot",
+            dataDir: appSupport.appendingPathComponent("PicoSpot/soloist-data").path,
+            cacheDir: caches.appendingPathComponent("PicoSpot/soloist-cache").path,
+            initialVolume: 52428
+        )
+    }
 }
 
 enum ConnectionState: Int, Sendable, Equatable {
@@ -49,6 +57,7 @@ struct EngineTrack: Sendable, Equatable {
 
 enum EngineEvent: Sendable, Equatable {
     case connectionChanged(ConnectionState, deviceID: String?)
+    case authStateChanged(loggedIn: Bool)
     case playbackState(PlaybackState, positionMs: UInt32, durationMs: UInt32)
     case trackChanged(EngineTrack)
     case positionSync(positionMs: UInt32, durationMs: UInt32)
@@ -57,55 +66,19 @@ enum EngineEvent: Sendable, Equatable {
     case error(code: Int32, message: String)
 }
 
-extension EngineEvent {
-    /// Copies every C string synchronously before the C event struct goes out
-    /// of scope. Must only be called from the C callback trampoline.
-    init(cEvent event: UnsafePointer<PicoSpotEvent>) {
-        let raw = event.pointee
-        func copyString(_ pointer: UnsafePointer<CChar>?) -> String {
-            guard let pointer else { return "" }
-            return String(cString: pointer)
-        }
-
-        let kind = Int(raw.kind.rawValue)
-        switch kind {
-        case 1: // PICOSPOT_EVENT_CONNECTION_CHANGED
-            let state = ConnectionState(rawValue: Int(raw.connection_state.rawValue)) ?? .disconnected
-            let message = copyString(raw.message)
-            self = .connectionChanged(state, deviceID: message.isEmpty ? nil : message)
-        case 2: // PICOSPOT_EVENT_PLAYBACK_STATE
-            let state = PlaybackState(rawValue: Int(raw.playback_state.rawValue)) ?? .stopped
-            self = .playbackState(state, positionMs: raw.position_ms, durationMs: raw.duration_ms)
-        case 3: // PICOSPOT_EVENT_TRACK_CHANGED
-            let track = EngineTrack(
-                uri: copyString(raw.track_uri),
-                title: copyString(raw.title),
-                artist: copyString(raw.artist),
-                album: copyString(raw.album),
-                artworkURL: copyString(raw.artwork_url),
-                durationMs: raw.duration_ms
-            )
-            self = .trackChanged(track)
-        case 4: // PICOSPOT_EVENT_POSITION_SYNC
-            self = .positionSync(positionMs: raw.position_ms, durationMs: raw.duration_ms)
-        case 5: // PICOSPOT_EVENT_VOLUME_CHANGED
-            self = .volumeChanged(raw.volume)
-        case 6: // PICOSPOT_EVENT_MODES_CHANGED
-            let repeatMode = RepeatMode(rawValue: Int(raw.repeat_mode.rawValue)) ?? .off
-            self = .modesChanged(shuffle: raw.shuffle, repeatMode: repeatMode)
-        default: // PICOSPOT_EVENT_ERROR
-            self = .error(code: raw.error_code, message: copyString(raw.message))
-        }
-    }
-}
-
-enum EngineBridgeError: LocalizedError {
-    case creationFailed
+enum EngineBridgeError: LocalizedError, Equatable {
+    case soloistBinaryNotFound
+    case apiKeySetupFailed(String)
+    case launchFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .creationFailed:
-            return "Failed to create the PicoSpot audio engine."
+        case .soloistBinaryNotFound:
+            return "Spotify Soloist binary not found in ~/Library/Application Support/PicoSpot/bin/soloist."
+        case .apiKeySetupFailed(let detail):
+            return "Failed to save Soloist API key: \(detail)"
+        case .launchFailed(let detail):
+            return "Failed to start Spotify Soloist: \(detail)"
         }
     }
 }

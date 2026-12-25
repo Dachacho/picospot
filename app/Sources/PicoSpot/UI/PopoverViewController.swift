@@ -2,7 +2,7 @@ import AppKit
 
 @MainActor
 struct PopoverActions {
-    var onSignIn: (String) -> Void
+    var onSignIn: (String, String) -> Void
     var onPlayTrack: (SpotifyTrack, String?) -> Void
     var onPlayContext: (String) -> Void
     var onPlayPause: () -> Void
@@ -244,8 +244,8 @@ final class PopoverViewController: NSViewController {
             onboardingView.topAnchor.constraint(equalTo: rootView.topAnchor),
             onboardingView.bottomAnchor.constraint(equalTo: rootView.bottomAnchor),
         ])
-        onboardingVC.onSignIn = { [weak self] clientID in
-            self?.actions.onSignIn(clientID)
+        onboardingVC.onSignIn = { [weak self] clientID, soloistKey in
+            self?.actions.onSignIn(clientID, soloistKey)
         }
     }
 
@@ -300,6 +300,10 @@ final class PopoverViewController: NSViewController {
 
     func prefillClientID(_ clientID: String) {
         onboardingVC.prefillClientID(clientID)
+    }
+
+    func prefillSoloistKey(_ key: String) {
+        onboardingVC.prefillSoloistKey(key)
     }
 
     func showError(_ message: String) {

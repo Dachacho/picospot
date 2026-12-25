@@ -6,11 +6,48 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+
+struct StderrLogger {
+    verbose: bool,
+}
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        if self.verbose {
+            metadata.level() <= log::Level::Debug
+        } else {
+            metadata.level() <= log::Level::Warn
+        }
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[librespot {} {}] {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_logger() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let verbose = std::env::var("PICOSPOT_LOG").is_ok();
+        let logger: &'static StderrLogger = Box::leak(Box::new(StderrLogger { verbose }));
+        if log::set_logger(logger).is_ok() {
+            log::set_max_level(if verbose {
+                log::LevelFilter::Debug
+            } else {
+                log::LevelFilter::Warn
+            });
+        }
+    });
+}
 
 mod commands;
 mod coreaudio_sink;
@@ -129,6 +166,7 @@ pub unsafe extern "C" fn picospot_create(
     user_data: *mut c_void,
 ) -> *mut PicoSpotEngine {
     ffi_guard(std::ptr::null_mut(), || {
+        init_logger();
         if config.is_null() {
             return std::ptr::null_mut();
         }

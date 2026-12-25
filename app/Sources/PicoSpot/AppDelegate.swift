@@ -16,16 +16,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var isSignedIn = false
     private var deviceID: String?
+    private var soloistLoggedIn = false
     private var currentTrack: EngineTrack?
     private var playbackState: PlaybackState = .stopped
     private var positionMs: UInt32 = 0
     private var durationMs: UInt32 = 0
-    private var volume: UInt16 = 32768
+    private var volume: UInt16 = 52428
     private var shuffle = false
     private var repeatMode: RepeatMode = .off
     private var isLiked = false
-    private var isReconnecting = false
-    private var reconnectAttempts = 0
     private var artworkTask: Task<Void, Never>?
     private var signInTask: Task<Void, Never>?
 
@@ -42,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         statusBar = StatusBarController()
         statusBar.onTogglePopover = { [weak self] in self?.togglePopover() }
+        statusBar.onSetSoloistKey = { [weak self] in self?.promptForSoloistAPIKey() }
         statusBar.onSignOut = { [weak self] in self?.forceSignOut(message: nil, preserveClientID: false) }
         statusBar.onQuit = { NSApp.terminate(nil) }
         statusBar.setSignedIn(false)
@@ -60,17 +60,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         wireMediaKeys()
 
-        do {
-            let configuration = EngineConfiguration(
-                deviceName: "PicoSpot",
-                cacheDir: nil,
-                initialVolume: volume
-            )
-            engine = try EngineBridge(configuration: configuration) { [weak self] event in
-                self?.handleEngineEvent(event)
-            }
-        } catch {
-            popoverVC.showOnboarding(message: error.localizedDescription)
+        var config = EngineConfiguration.default
+        config.initialVolume = volume
+        engine = EngineBridge(configuration: config) { [weak self] event in
+            self?.handleEngineEvent(event)
         }
 
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -103,14 +96,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         mediaKeys.onPlayPause = { [weak self] in self?.engine?.playPause() }
         mediaKeys.onNext = { [weak self] in self?.engine?.next() }
         mediaKeys.onPrevious = { [weak self] in self?.engine?.previous() }
-        mediaKeys.onSeek = { [weak self] ms in
-            self?.seek(to: ms)
-        }
+        mediaKeys.onSeek = { [weak self] ms in self?.seek(to: ms) }
     }
 
     private func makeActions() -> PopoverActions {
         PopoverActions(
-            onSignIn: { [weak self] clientID in self?.beginSignIn(clientID: clientID) },
+            onSignIn: { [weak self] clientID, soloistKey in
+                self?.beginSignIn(clientID: clientID, soloistAPIKey: soloistKey)
+            },
             onPlayTrack: { [weak self] track, contextURI in
                 self?.playTrack(track, contextURI: contextURI)
             },
@@ -131,14 +124,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         )
     }
 
-    // MARK: Auth / Connection
+    // MARK: Auth / Soloist Startup
 
     private func bootstrapAuth() async {
         if let storedClientID = await auth.storedClientID(),
            storedClientID == OAuthPKCEClient.defaultClientID {
-            // Migrate away from the globally rate-limited shared librespot Client ID.
             forceSignOut(
-                message: "Spotify rate-limits the shared Client ID. Paste your own Client ID from developer.spotify.com/dashboard to load playlists, liked songs, and search.",
+                message: "Spotify rate-limits the shared Client ID. Paste your own Client ID and Soloist API Key below.",
                 preserveClientID: false
             )
             return
@@ -147,11 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             isSignedIn = true
             statusBar.setSignedIn(true)
             popoverVC.showMain()
-            if await auth.hasStreamingCredentials() {
-                await connectWithStoredToken(forceRefresh: false)
-            } else {
-                await authorizeStreamingAndConnect()
-            }
+            await startSoloistIfConfigured()
         } else {
             isSignedIn = false
             statusBar.setSignedIn(false)
@@ -159,27 +147,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if let storedClientID = await auth.storedClientID() {
                 popoverVC.prefillClientID(storedClientID)
             }
+            if let storedKey = await auth.storedSoloistAPIKey() {
+                popoverVC.prefillSoloistKey(storedKey)
+            }
         }
     }
 
-    private func beginSignIn(clientID: String) {
+    private func beginSignIn(clientID: String, soloistAPIKey: String) {
         signInTask?.cancel()
         signInTask = nil
         popoverVC.setOnboardingBusy(true)
         signInTask = Task { [weak self] in
-            // Brief yield so a cancelled previous listener finishes tearing down its socket.
             try? await Task.sleep(for: .milliseconds(100))
             guard !Task.isCancelled, let self else { return }
             do {
-                let token = try await self.auth.signIn(clientID: clientID)
+                _ = try await self.auth.signIn(clientID: clientID, soloistAPIKey: soloistAPIKey)
                 guard !Task.isCancelled else { return }
                 self.signInTask = nil
                 self.isSignedIn = true
-                self.reconnectAttempts = 0
                 self.statusBar.setSignedIn(true)
                 self.popoverVC.setOnboardingBusy(false)
                 self.popoverVC.showMain()
-                self.engine?.connectWithToken(token)
+                await self.startSoloistIfConfigured()
             } catch is CancellationError {
                 return
             } catch {
@@ -190,67 +179,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func authorizeStreamingAndConnect() async {
-        do {
-            let streamingToken = try await auth.signInStreaming()
-            engine?.connectWithToken(streamingToken)
-        } catch is CancellationError {
-            return
-        } catch {
-            popoverVC.showError("Audio engine sign-in failed: \(error.localizedDescription)")
+    private func startSoloistIfConfigured() async {
+        let key = await auth.storedSoloistAPIKey()
+        if let key, !key.isEmpty {
+            engine?.start(apiKey: key)
+        } else {
+            popoverVC.showError("No Soloist API key set yet. Click the gear icon → \"Set Soloist API Key…\" to enable lossless playback.")
         }
     }
 
-    private func connectWithStoredToken(forceRefresh: Bool) async {
-        do {
-            let token = forceRefresh
-                ? try await auth.forceRefreshStreamingAccessToken()
-                : try await auth.validStreamingAccessToken()
-            engine?.connectWithToken(token)
-        } catch {
-            if Self.isInvalidGrant(error) {
-                forceSignOut(
-                    message: "Spotify session expired. Please sign in again.",
-                    preserveClientID: true
-                )
-            } else {
-                // Transient network/keychain failure: keep credentials intact
-                // and let a later wake/manual open retry.
-                popoverVC.showError("Could not reach Spotify: \(error.localizedDescription)")
+    private func promptForSoloistAPIKey() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Spotify Soloist API Key"
+        alert.informativeText = "Generate a free Soloist API Key at developer.spotify.com/dashboard (Premium required) and paste it below:"
+        alert.addButton(withTitle: "Save & Connect")
+        alert.addButton(withTitle: "Cancel")
+
+        let input = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        input.placeholderString = "Paste Soloist API Key"
+        alert.accessoryView = input
+
+        let response = alert.runModal()
+        guard response == .alertFirstButtonReturn else { return }
+        let key = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.auth.saveSoloistAPIKey(key)
+                self.popoverVC.showError("")
+                self.engine?.start(apiKey: key)
+            } catch {
+                self.popoverVC.showError(error.localizedDescription)
             }
         }
     }
 
-    private static func isInvalidGrant(_ error: Error) -> Bool {
-        if case OAuthError.notAuthenticated = error {
-            return true
-        }
-        if case OAuthError.tokenExchangeFailed(let status, let body) = error {
-            let lower = body.lowercased()
-            return status == 400 || status == 401
-                || lower.contains("invalid_grant")
-                || lower.contains("invalid_client")
-                || lower.contains("invalid_token")
-        }
-        return false
-    }
-
-    private func scheduleReconnect() {
-        guard isSignedIn, !isReconnecting, reconnectAttempts < 2 else { return }
-        isReconnecting = true
-        reconnectAttempts += 1
-        Task { [weak self] in
-            guard let self else { return }
-            defer { self.isReconnecting = false }
-            await self.connectWithStoredToken(forceRefresh: false)
-        }
-    }
-
     private func forceSignOut(message: String?, preserveClientID: Bool) {
+        signInTask?.cancel()
+        signInTask = nil
         isSignedIn = false
         deviceID = nil
-        reconnectAttempts = 0
-        isReconnecting = false
+        soloistLoggedIn = false
         currentTrack = nil
         playbackState = .stopped
         positionMs = 0
@@ -287,10 +259,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func handleDidWake() {
         guard isSignedIn else { return }
-        // Re-check session health after sleep: reconnect even if we still have
-        // a stale device ID from before the Mac slept.
-        reconnectAttempts = 0
-        scheduleReconnect()
+        if engine?.isConnected != true {
+            Task { [weak self] in
+                await self?.startSoloistIfConfigured()
+            }
+        }
     }
 
     // MARK: Engine Events
@@ -300,16 +273,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .connectionChanged(let state, let device):
             switch state {
             case .connected:
-                deviceID = device
-                isReconnecting = false
-                reconnectAttempts = 0
+                if let device, !device.isEmpty {
+                    deviceID = device
+                }
             case .connecting:
                 deviceID = nil
             case .disconnected:
                 deviceID = nil
-                if isSignedIn {
-                    scheduleReconnect()
-                }
+                soloistLoggedIn = false
+            }
+
+        case .authStateChanged(let loggedIn):
+            soloistLoggedIn = loggedIn
+            if loggedIn {
+                popoverVC.showError("")
+            } else if isSignedIn {
+                popoverVC.showError("Open Spotify on your phone once and select \"PicoSpot\" in Connect devices to pair audio.")
             }
 
         case .playbackState(let state, let position, let duration):
@@ -365,33 +344,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: Playback Actions
 
     private func playTrack(_ track: SpotifyTrack, contextURI: String?) {
-        if let deviceID, let contextURI, !deviceID.isEmpty {
+        if let deviceID, let contextURI, !deviceID.isEmpty, soloistLoggedIn {
             let uri = track.uri
             Task { [weak self] in
                 guard let self else { return }
                 do {
                     try await self.api.play(deviceID: deviceID, contextURI: contextURI, offsetURI: uri)
                 } catch {
-                    self.engine?.playURI(uri)
+                    fputs("[PicoSpot] Web API play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
+                    self.playDirectly(uri: uri)
                 }
             }
         } else {
-            engine?.playURI(track.uri)
+            playDirectly(uri: track.uri)
         }
     }
 
     private func playContext(_ uri: String) {
-        if let deviceID, !deviceID.isEmpty {
+        if let deviceID, !deviceID.isEmpty, soloistLoggedIn {
             Task { [weak self] in
                 guard let self else { return }
                 do {
                     try await self.api.play(deviceID: deviceID, contextURI: uri)
                 } catch {
-                    self.engine?.playURI(uri)
+                    fputs("[PicoSpot] Web API context play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
+                    self.playDirectly(uri: uri)
                 }
             }
         } else {
-            engine?.playURI(uri)
+            playDirectly(uri: uri)
+        }
+    }
+
+    private func playDirectly(uri: String) {
+        guard let engine, engine.isConnected else {
+            popoverVC.showError("Soloist audio engine is not connected. Click the gear icon → \"Set Soloist API Key…\".")
+            return
+        }
+        guard soloistLoggedIn else {
+            popoverVC.showError("Open Spotify on your phone once and select \"PicoSpot\" in Connect devices to pair audio.")
+            return
+        }
+        if !engine.playURI(uri) {
+            popoverVC.showError("Could not send playback command to Soloist.")
         }
     }
 
@@ -469,7 +464,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let url = URL(string: track.artworkURL), !track.artworkURL.isEmpty else { return }
         let cache = artworkCache
         if !popover.isShown {
-            // Keep closed-popover memory bounded to the current track's art.
             cache.purgeKeepingOnlyNowPlaying(artworkURL: url)
         }
         artworkTask = Task { [weak self] in
@@ -496,10 +490,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
         popoverVC.focusSearch()
-        if isSignedIn, deviceID == nil {
-            reconnectAttempts = 0
-            scheduleReconnect()
-        }
     }
 
     private func closePopover() {

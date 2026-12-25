@@ -13,6 +13,7 @@ librespot-core = "0.8.0"
 librespot-playback = { version = "0.8.0", default-features = false }
 librespot-connect = "0.8.0"
 librespot-metadata = "0.8.0"
+log = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 # librespot-core 0.8's build script uses vergen-gitcl 1.0 which is incompatible

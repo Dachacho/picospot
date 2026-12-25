@@ -120,10 +120,24 @@ final class MediaKeyController: NSObject {
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
         ]
         if let artwork {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+            info[MPMediaItemPropertyArtwork] = Self.makeMediaArtwork(for: artwork)
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = Self.nowPlayingState(for: playbackState)
+    }
+
+    private final class SendableImageBox: @unchecked Sendable {
+        let image: NSImage
+        init(_ image: NSImage) { self.image = image }
+    }
+
+    /// Creates `MPMediaItemArtwork` outside `@MainActor` so `MPNowPlayingInfoCenter`
+    /// can safely invoke the request handler on its internal background queue.
+    nonisolated private static func makeMediaArtwork(for image: NSImage) -> MPMediaItemArtwork {
+        let box = SendableImageBox(image)
+        return MPMediaItemArtwork(boundsSize: image.size) { _ in
+            box.image
+        }
     }
 
     private static func nowPlayingState(for state: PlaybackState) -> MPNowPlayingPlaybackState {

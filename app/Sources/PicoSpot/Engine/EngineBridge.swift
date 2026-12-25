@@ -1,196 +1,653 @@
 import Foundation
-import CPicoSpotCore
 
-/// Retained callback context passed to C as opaque `user_data`.
-///
-/// Holding the handler in a dedicated box (instead of passing the bridge
-/// itself unretained) means a queued main-queue callback can never dereference
-/// a deallocated `EngineBridge`. The box is closed on shutdown and released on
-/// the main queue after all previously queued callbacks have drained.
-@MainActor
-private final class EngineCallbackBox {
-    var isClosed = false
-    var handler: ((EngineEvent) -> Void)?
+/// Pure-Swift JSON parser & encoder for Spotify Soloist's local WebSocket API.
+enum SoloistProtocol {
+    static func volumePercent(from rawVolume: UInt16) -> Int {
+        Int((Double(rawVolume) / Double(UInt16.max) * 100.0).rounded())
+    }
 
-    func deliver(_ event: EngineEvent) {
-        guard !isClosed else { return }
-        handler?(event)
+    static func rawVolume(from percent: Int) -> UInt16 {
+        let clamped = max(0, min(100, percent))
+        return UInt16((Double(clamped) / 100.0 * Double(UInt16.max)).rounded())
+    }
+
+    static func encodeCommand(_ command: String, extra: [String: Any] = [:]) -> String? {
+        var payload: [String: Any] = [
+            "type": "command",
+            "command": command,
+        ]
+        for (k, v) in extra {
+            payload[k] = v
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return text
+    }
+
+    /// Parses a single JSON text frame from Soloist into zero or more `EngineEvent`s.
+    static func parseEvents(from text: String,
+                            lastTrackURI: inout String?,
+                            lastDurationMs: inout UInt32) -> [EngineEvent] {
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["type"] as? String else {
+            return []
+        }
+
+        switch type {
+        case "auth_state":
+            let loggedIn: Bool
+            if let flag = json["logged_in"] as? Bool {
+                loggedIn = flag
+            } else if let state = json["state"] as? String {
+                loggedIn = state.lowercased() == "logged_in"
+            } else {
+                loggedIn = false
+            }
+            return [.authStateChanged(loggedIn: loggedIn)]
+
+        case "playback_state", "playback_changed", "track_changed":
+            return parsePlaybackSnapshot(json, lastTrackURI: &lastTrackURI, lastDurationMs: &lastDurationMs)
+
+        case "position_sync":
+            let posDict = (json["position"] as? [String: Any]) ?? json
+            let posMs = uint32Value(posDict["position_ms"]) ?? 0
+            let durMs = uint32Value(posDict["duration_ms"]) ?? lastDurationMs
+            return [.positionSync(positionMs: posMs, durationMs: durMs)]
+
+        case "volume_changed":
+            if let vol = intValue(json["volume"]) {
+                return [.volumeChanged(rawVolume(from: vol))]
+            }
+            return []
+
+        case "error":
+            let msg = (json["message"] as? String)
+                ?? (json["error"] as? String)
+                ?? "Soloist reported an error."
+            return [.error(code: -1, message: msg)]
+
+        default:
+            return []
+        }
+    }
+
+    private static func parsePlaybackSnapshot(_ json: [String: Any],
+                                              lastTrackURI: inout String?,
+                                              lastDurationMs: inout UInt32) -> [EngineEvent] {
+        var events: [EngineEvent] = []
+
+        if let item = json["item"] as? [String: Any],
+           let track = parseEntityTrack(item) {
+            if track.durationMs > 0 {
+                lastDurationMs = track.durationMs
+            }
+            if track.uri != lastTrackURI {
+                lastTrackURI = track.uri
+                events.append(.trackChanged(track))
+            }
+        }
+
+        if let status = json["status"] as? String {
+            let state: PlaybackState
+            switch status.lowercased() {
+            case "playing": state = .playing
+            case "paused": state = .paused
+            case "buffering", "loading": state = .loading
+            default: state = .stopped
+            }
+            let posDict = json["position"] as? [String: Any]
+            let posMs = uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0
+            events.append(.playbackState(state, positionMs: posMs, durationMs: lastDurationMs))
+        }
+
+        if let vol = intValue(json["volume"]) {
+            events.append(.volumeChanged(rawVolume(from: vol)))
+        }
+
+        if let options = json["options"] as? [String: Any] {
+            let shuffle = (options["shuffle"] as? Bool)
+                ?? (options["shuffling_context"] as? Bool)
+                ?? false
+            let repeatMode: RepeatMode
+            if let repStr = options["repeat"] as? String {
+                switch repStr.lowercased() {
+                case "track": repeatMode = .track
+                case "context": repeatMode = .context
+                default: repeatMode = .off
+                }
+            } else if (options["repeating_track"] as? Bool) == true {
+                repeatMode = .track
+            } else if (options["repeating_context"] as? Bool) == true {
+                repeatMode = .context
+            } else {
+                repeatMode = .off
+            }
+            events.append(.modesChanged(shuffle: shuffle, repeatMode: repeatMode))
+        }
+
+        return events
+    }
+
+    private static func parseEntityTrack(_ item: [String: Any]) -> EngineTrack? {
+        guard let uri = item["uri"] as? String, !uri.isEmpty else { return nil }
+        let decorations = item["decorations"] as? [String: Any]
+        let identity = decorations?["identity"] as? [String: Any]
+        let playback = decorations?["playback"] as? [String: Any]
+        let visual = decorations?["visual_identity"] as? [String: Any]
+
+        let title = (identity?["name"] as? String)
+            ?? (item["name"] as? String)
+            ?? ""
+        let durationMs = uint32Value(playback?["duration_ms"])
+            ?? uint32Value(item["duration_ms"])
+            ?? 0
+
+        var artistNames: [String] = []
+        if let creators = decorations?["creators"] as? [[String: Any]] {
+            for creator in creators {
+                let target = (creator["entity"] as? [String: Any]) ?? creator
+                if let cDec = target["decorations"] as? [String: Any],
+                   let cId = cDec["identity"] as? [String: Any],
+                   let name = cId["name"] as? String, !name.isEmpty {
+                    artistNames.append(name)
+                } else if let name = target["name"] as? String, !name.isEmpty {
+                    artistNames.append(name)
+                }
+            }
+        }
+
+        var albumName = ""
+        if let parent = decorations?["parent"] as? [String: Any] {
+            let target = (parent["entity"] as? [String: Any]) ?? parent
+            if let pDec = target["decorations"] as? [String: Any],
+               let pId = pDec["identity"] as? [String: Any],
+               let name = pId["name"] as? String {
+                albumName = name
+            } else if let name = target["name"] as? String {
+                albumName = name
+            }
+        }
+
+        var artworkURL = ""
+        if let covers = visual?["cover"] as? [[String: Any]] {
+            if let preferred = covers.first(where: { ($0["size"] as? String) == "default" }),
+               let url = preferred["url"] as? String {
+                artworkURL = url
+            } else if let firstURL = covers.first?["url"] as? String {
+                artworkURL = firstURL
+            }
+        }
+
+        return EngineTrack(
+            uri: uri,
+            title: title,
+            artist: artistNames.joined(separator: ", "),
+            album: albumName,
+            artworkURL: artworkURL,
+            durationMs: durationMs
+        )
+    }
+
+    private static func uint32Value(_ value: Any?) -> UInt32? {
+        if let n = value as? NSNumber {
+            return UInt32(max(0, n.int64Value))
+        }
+        return nil
+    }
+
+    private static func intValue(_ value: Any?) -> Int? {
+        if let n = value as? NSNumber {
+            return n.intValue
+        }
+        return nil
     }
 }
 
-/// Safe `@MainActor` wrapper around the opaque `PicoSpotEngine *` C handle.
-///
-/// The C callback trampoline copies all strings synchronously into a
-/// `Sendable` `EngineEvent` before dispatching to the main queue.
+/// Manages the local headless Spotify Soloist process and communicates with it
+/// over its local loopback WebSocket API (`--ws 127.0.0.1:0`).
 @MainActor
 final class EngineBridge {
-    private var handle: OpaquePointer?
-    private var isShutdown = false
+    private let configuration: EngineConfiguration
     private var onEvent: ((EngineEvent) -> Void)?
-    private let callbackBox = EngineCallbackBox()
-    private var callbackBoxPointer: UnsafeMutableRawPointer?
+
+    private var process: Process?
+    private var wsTask: URLSessionWebSocketTask?
+    private var wsSession: URLSession?
+    private var startupTask: Task<Void, Never>?
+    private var receiveTask: Task<Void, Never>?
+
+    private var isShutdown = false
+    private(set) var isConnected = false
+    private(set) var isLoggedIn = false
+    private(set) var deviceID: String?
+
+    private var currentPlaybackState: PlaybackState = .stopped
+    private var lastTrackURI: String?
+    private var lastDurationMs: UInt32 = 0
 
     init(configuration: EngineConfiguration = .default,
-         onEvent: @escaping (EngineEvent) -> Void) throws {
+         onEvent: @escaping (EngineEvent) -> Void) {
+        self.configuration = configuration
         self.onEvent = onEvent
-        callbackBox.handler = { [weak self] event in
-            self?.receive(event)
+    }
+
+    // MARK: Binary discovery & API key setup
+
+    static func findSoloistBinary() -> URL? {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let candidates: [URL] = [
+            appSupport.appendingPathComponent("PicoSpot/bin/soloist"),
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/soloist"),
+            URL(fileURLWithPath: "/opt/homebrew/bin/soloist"),
+            URL(fileURLWithPath: "/usr/local/bin/soloist"),
+            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin/soloist"),
+        ]
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
+    static func setupAPIKey(_ apiKey: String, dataDir: String = EngineConfiguration.default.dataDir) throws {
+        guard let binary = findSoloistBinary() else {
+            throw EngineBridgeError.soloistBinaryNotFound
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+
+        let proc = Process()
+        proc.executableURL = binary
+        proc.arguments = ["setup-api-key", "--data-dir", dataDir]
+
+        let stdinPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = stdinPipe
+        proc.standardOutput = Pipe()
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            throw EngineBridgeError.apiKeySetupFailed(error.localizedDescription)
         }
 
-        let boxPointer = Unmanaged.passRetained(callbackBox).toOpaque()
+        if let data = "\(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))\n".data(using: .utf8) {
+            stdinPipe.fileHandleForWriting.write(data)
+        }
+        try? stdinPipe.fileHandleForWriting.close()
+        proc.waitUntilExit()
 
-        let created: OpaquePointer? = configuration.deviceName.withCString { namePointer in
-            var config = PicoSpotConfig(
-                device_name: namePointer,
-                cache_dir: nil,
-                initial_volume: configuration.initialVolume
-            )
-            if let cacheDir = configuration.cacheDir {
-                return cacheDir.withCString { cachePointer in
-                    config.cache_dir = cachePointer
-                    return picospot_create(&config, picoSpotEventTrampoline, boxPointer)
+        guard proc.terminationStatus == 0 else {
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw EngineBridgeError.apiKeySetupFailed(errText.isEmpty ? "Exit code \(proc.terminationStatus)" : errText)
+        }
+    }
+
+    // MARK: Lifecycle
+
+    func start(apiKey: String? = nil) {
+        guard !isShutdown else { return }
+        disconnect()
+
+        guard let binary = Self.findSoloistBinary() else {
+            emit(.error(code: -1, message: EngineBridgeError.soloistBinaryNotFound.localizedDescription))
+            emit(.connectionChanged(.disconnected, deviceID: nil))
+            return
+        }
+
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(atPath: configuration.dataDir, withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: configuration.cacheDir, withIntermediateDirectories: true)
+        } catch {
+            emit(.error(code: -1, message: "Could not create Soloist directories: \(error.localizedDescription)"))
+            return
+        }
+
+        if let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            do {
+                try Self.setupAPIKey(apiKey, dataDir: configuration.dataDir)
+            } catch {
+                emit(.error(code: -1, message: error.localizedDescription))
+                return
+            }
+        }
+
+        // Remove any stale ws.port before launching so we wait for the new instance.
+        let wsPortURL = URL(fileURLWithPath: configuration.dataDir).appendingPathComponent("ws.port")
+        try? fm.removeItem(at: wsPortURL)
+
+        let proc = Process()
+        proc.executableURL = binary
+        let initialPercent = SoloistProtocol.volumePercent(from: configuration.initialVolume)
+        proc.arguments = [
+            "-n", configuration.deviceName,
+            "--integrator-name", "PicoSpot",
+            "-D", configuration.dataDir,
+            "-C", configuration.cacheDir,
+            "-z", "100",
+            "-i", String(initialPercent),
+            "-w", "127.0.0.1:0",
+        ]
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        Self.attachLogReader(outPipe.fileHandleForReading) { [weak self] parsedID in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.deviceID = parsedID
+                if self.isConnected {
+                    self.emit(.connectionChanged(.connected, deviceID: parsedID))
                 }
             }
-            return picospot_create(&config, picoSpotEventTrampoline, boxPointer)
+        }
+        Self.attachLogReader(errPipe.fileHandleForReading) { [weak self] parsedID in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.deviceID = parsedID
+                if self.isConnected {
+                    self.emit(.connectionChanged(.connected, deviceID: parsedID))
+                }
+            }
         }
 
-        guard let created else {
-            callbackBox.handler = nil
-            callbackBox.isClosed = true
-            Unmanaged<EngineCallbackBox>.fromOpaque(boxPointer).release()
-            throw EngineBridgeError.creationFailed
+        Self.attachTerminationHandler(to: proc) { [weak self] terminated, code in
+            Task { @MainActor [weak self] in
+                guard let self, self.process === terminated else { return }
+                self.handleProcessExit(status: code)
+            }
         }
-        handle = created
-        callbackBoxPointer = boxPointer
+
+        emit(.connectionChanged(.connecting, deviceID: nil))
+
+        do {
+            try proc.run()
+            self.process = proc
+        } catch {
+            emit(.error(code: -1, message: EngineBridgeError.launchFailed(error.localizedDescription).localizedDescription))
+            emit(.connectionChanged(.disconnected, deviceID: nil))
+            return
+        }
+
+        startupTask = Task { [weak self] in
+            guard let self else { return }
+            await self.waitForWebSocketAndConnect(portFileURL: wsPortURL)
+        }
     }
 
-    fileprivate func receive(_ event: EngineEvent) {
-        guard !isShutdown, handle != nil else { return }
-        onEvent?(event)
+    func disconnect() {
+        startupTask?.cancel()
+        startupTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+
+        wsTask?.cancel(with: .normalClosure, reason: nil)
+        wsTask = nil
+        wsSession?.invalidateAndCancel()
+        wsSession = nil
+
+        if let proc = process {
+            process = nil
+            if proc.isRunning {
+                proc.terminate()
+                let deadline = Date().addingTimeInterval(0.8)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
+            }
+        }
+
+        isConnected = false
+        isLoggedIn = false
+        deviceID = nil
+        lastTrackURI = nil
+        lastDurationMs = 0
+        currentPlaybackState = .stopped
     }
 
-    // MARK: Session / Auth
-
-    @discardableResult
-    func connectWithToken(_ accessToken: String) -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return accessToken.withCString { picospot_connect_with_token(handle, $0) }
-    }
-
-    @discardableResult
-    func disconnect() -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_disconnect(handle)
+    func shutdown() {
+        guard !isShutdown else { return }
+        isShutdown = true
+        onEvent = nil
+        disconnect()
     }
 
     // MARK: Playback Controls
 
     @discardableResult
-    func playURI(_ uri: String) -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return uri.withCString { picospot_play_uri(handle, $0) }
+    func playURI(_ uri: String) -> Bool {
+        guard isConnected else { return false }
+        sendCommand("activate")
+        sendCommand("play", extra: ["uri": uri])
+        return true
     }
 
     @discardableResult
-    func play() -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_play(handle)
+    func play() -> Bool {
+        guard isConnected else { return false }
+        sendCommand("play")
+        return true
     }
 
     @discardableResult
-    func pause() -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_pause(handle)
+    func pause() -> Bool {
+        guard isConnected else { return false }
+        sendCommand("pause")
+        return true
     }
 
     @discardableResult
-    func playPause() -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_play_pause(handle)
+    func playPause() -> Bool {
+        guard isConnected else { return false }
+        if currentPlaybackState == .playing {
+            sendCommand("pause")
+        } else {
+            sendCommand("play")
+        }
+        return true
     }
 
     @discardableResult
-    func next() -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_next(handle)
+    func next() -> Bool {
+        guard isConnected else { return false }
+        sendCommand("skip_next")
+        return true
     }
 
     @discardableResult
-    func previous() -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_previous(handle)
+    func previous() -> Bool {
+        guard isConnected else { return false }
+        sendCommand("skip_prev")
+        return true
     }
 
     @discardableResult
-    func seek(positionMs: UInt32) -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_seek(handle, positionMs)
+    func seek(positionMs: UInt32) -> Bool {
+        guard isConnected else { return false }
+        sendCommand("seek", extra: ["position_ms": Int(positionMs)])
+        return true
     }
 
     @discardableResult
-    func setVolume(_ volume: UInt16) -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_set_volume(handle, volume)
+    func setVolume(_ volume: UInt16) -> Bool {
+        guard isConnected else { return false }
+        sendCommand("set_volume", extra: ["volume": SoloistProtocol.volumePercent(from: volume)])
+        return true
     }
 
     @discardableResult
-    func setShuffle(_ enabled: Bool) -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        return picospot_set_shuffle(handle, enabled)
+    func setShuffle(_ enabled: Bool) -> Bool {
+        guard isConnected else { return false }
+        sendCommand("set_shuffle", extra: ["enabled": enabled])
+        return true
     }
 
     @discardableResult
-    func setRepeat(_ mode: RepeatMode) -> PicoSpotResult {
-        guard let handle, !isShutdown else { return PICOSPOT_ERR_INTERNAL }
-        let cMode = PicoSpotRepeatMode(rawValue: UInt32(mode.rawValue))
-        return picospot_set_repeat(handle, cMode)
+    func setRepeat(_ mode: RepeatMode) -> Bool {
+        guard isConnected else { return false }
+        switch mode {
+        case .off:
+            sendCommand("set_repeat_track", extra: ["enabled": false])
+            sendCommand("set_repeat_context", extra: ["enabled": false])
+        case .context:
+            sendCommand("set_repeat_track", extra: ["enabled": false])
+            sendCommand("set_repeat_context", extra: ["enabled": true])
+        case .track:
+            sendCommand("set_repeat_context", extra: ["enabled": false])
+            sendCommand("set_repeat_track", extra: ["enabled": true])
+        }
+        return true
     }
 
-    // MARK: Lifecycle
+    // MARK: Internals
 
-    /// Stops the Tokio engine and guarantees no callbacks fire afterwards.
-    func shutdown() {
-        guard let handle else { return }
-        isShutdown = true
-        self.handle = nil
-        onEvent = nil
-        callbackBox.isClosed = true
-        callbackBox.handler = nil
+    private func emit(_ event: EngineEvent) {
+        guard !isShutdown else { return }
+        if case .playbackState(let state, _, _) = event {
+            currentPlaybackState = state
+        }
+        onEvent?(event)
+    }
 
-        picospot_destroy(handle)
+    private func sendCommand(_ command: String, extra: [String: Any] = [:]) {
+        guard let wsTask, let text = SoloistProtocol.encodeCommand(command, extra: extra) else { return }
+        Self.sendWebSocketString(text, command: command, on: wsTask)
+    }
 
-        if let pointer = callbackBoxPointer {
-            callbackBoxPointer = nil
-            let bits = UInt(bitPattern: pointer)
-            // FIFO ordering guarantees this runs after any event blocks that
-            // were already queued before shutdown.
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let rawPointer = UnsafeMutableRawPointer(bitPattern: bits) else { return }
-                    Unmanaged<EngineCallbackBox>.fromOpaque(rawPointer).release()
+    nonisolated private static func sendWebSocketString(_ text: String,
+                                                        command: String,
+                                                        on wsTask: URLSessionWebSocketTask) {
+        wsTask.send(.string(text)) { error in
+            if let error {
+                fputs("[PicoSpot] Soloist WS send(\(command)) error: \(error.localizedDescription)\n", stderr)
+            }
+        }
+    }
+
+    private func waitForWebSocketAndConnect(portFileURL: URL) async {
+        var port: Int?
+        for _ in 0..<100 {
+            if Task.isCancelled || isShutdown { return }
+            if let raw = try? String(contentsOf: portFileURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int(raw), parsed > 0 {
+                port = parsed
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+
+        guard !Task.isCancelled, !isShutdown else { return }
+        guard let port, let url = URL(string: "ws://127.0.0.1:\(port)") else {
+            emit(.error(code: -1, message: "Timed out waiting for Spotify Soloist WebSocket server."))
+            emit(.connectionChanged(.disconnected, deviceID: nil))
+            return
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        let session = URLSession(configuration: config)
+        let task = session.webSocketTask(with: url)
+        self.wsSession = session
+        self.wsTask = task
+        task.resume()
+
+        isConnected = true
+        emit(.connectionChanged(.connected, deviceID: deviceID))
+
+        receiveTask = Task { [weak self] in
+            guard let self else { return }
+            await self.receiveLoop(task: task)
+        }
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled && !isShutdown {
+            do {
+                let message = try await task.receive()
+                let text: String?
+                switch message {
+                case .string(let s): text = s
+                case .data(let d): text = String(data: d, encoding: .utf8)
+                @unknown default: text = nil
+                }
+                if let text {
+                    handleWebSocketText(text)
+                }
+            } catch {
+                if !Task.isCancelled && !isShutdown {
+                    fputs("[PicoSpot] Soloist WS closed: \(error.localizedDescription)\n", stderr)
+                    isConnected = false
+                    emit(.connectionChanged(.disconnected, deviceID: nil))
+                }
+                break
+            }
+        }
+    }
+
+    private func handleWebSocketText(_ text: String) {
+        let events = SoloistProtocol.parseEvents(
+            from: text,
+            lastTrackURI: &lastTrackURI,
+            lastDurationMs: &lastDurationMs
+        )
+        for event in events {
+            if case .authStateChanged(let loggedIn) = event {
+                isLoggedIn = loggedIn
+            }
+            emit(event)
+        }
+    }
+
+    nonisolated private static func attachTerminationHandler(
+        to process: Process,
+        onExit: @escaping @Sendable (Process, Int32) -> Void
+    ) {
+        process.terminationHandler = { terminated in
+            onExit(terminated, terminated.terminationStatus)
+        }
+    }
+
+    nonisolated private static func attachLogReader(
+        _ handle: FileHandle,
+        onDeviceID: @escaping @Sendable (String) -> Void
+    ) {
+        handle.readabilityHandler = { fh in
+            let data = fh.availableData
+            if data.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            guard let line = String(data: data, encoding: .utf8) else { return }
+            fputs("[Soloist] \(line)", stderr)
+            if let range = line.range(of: "device_id=") {
+                let rest = line[range.upperBound...]
+                let id = rest.prefix { !$0.isWhitespace && $0 != "," }
+                if !id.isEmpty {
+                    onDeviceID(String(id))
                 }
             }
         }
     }
-}
 
-/// C callback trampoline. Runs on a Rust Tokio thread.
-///
-/// Per the FFI contract, every C string is copied synchronously here (inside
-/// `EngineEvent(cEvent:)`) before hopping to the main queue.
-private func picoSpotEventTrampoline(
-    _ event: UnsafePointer<PicoSpotEvent>?,
-    _ userData: UnsafeMutableRawPointer?
-) {
-    guard let event, let userData else { return }
-    let swiftEvent = EngineEvent(cEvent: event)
-    let boxBits = UInt(bitPattern: userData)
-
-    DispatchQueue.main.async {
-        MainActor.assumeIsolated {
-            guard let pointer = UnsafeMutableRawPointer(bitPattern: boxBits) else { return }
-            let box = Unmanaged<EngineCallbackBox>.fromOpaque(pointer).takeUnretainedValue()
-            box.deliver(swiftEvent)
+    private func handleProcessExit(status: Int32) {
+        process = nil
+        isConnected = false
+        isLoggedIn = false
+        if isShutdown { return }
+        if status == 10 {
+            emit(.error(code: 10, message: "Spotify Soloist build expired (90-day limit). Download the latest macOS build to continue."))
+        } else if status != 0 && status != 15 {
+            emit(.error(code: status, message: "Spotify Soloist exited (code \(status)). Check your Soloist API key."))
         }
+        emit(.connectionChanged(.disconnected, deviceID: nil))
     }
 }
