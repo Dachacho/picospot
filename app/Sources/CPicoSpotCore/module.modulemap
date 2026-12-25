@@ -1,0 +1,4 @@
+module CPicoSpotCore {
+    header "../../../core/include/picospot_core.h"
+    export *
+}

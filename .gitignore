@@ -1,0 +1,30 @@
+# macOS
+.DS_Store
+*.swp
+
+# Rust
+/core/target/
+/core/Cargo.lock
+
+# Swift / Xcode
+/app/.build/
+/app/.swiftpm/
+/app/Package.resolved
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Build outputs
+/dist/
+*.app/
+*.dmg
+
+# Local secrets / credentials
+.env
+*.local
+credentials.json
+
+# Local agent specs & review checklists (untracked)
+/SPEC.md
+/REVIEW_CHECKLIST.md
+/specs/

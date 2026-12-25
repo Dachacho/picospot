@@ -1,0 +1,22 @@
+[package]
+name = "picospot_core"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight embedded librespot C FFI core for PicoSpot"
+
+[lib]
+name = "picospot_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# Workers implementing T1: pin compatible librespot-core, librespot-playback
+# (default-features = false, features = ["rodio-backend"]), librespot-connect,
+# librespot-metadata, and tokio (features = ["rt-multi-thread", "sync", "time"]).
+# See specs/02-rust-engine.md for strict dependency and thread-pool rules.
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
