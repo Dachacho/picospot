@@ -1,0 +1,346 @@
+import Foundation
+import Testing
+@testable import PicoSpot
+
+/// Thread-safe counter for asserting how many times token callbacks run.
+private final class TokenCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+/// URLProtocol stub with lock-guarded static state for injecting responses
+/// into a URLSession owned by the client under test.
+private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handler: Handler?
+    nonisolated(unsafe) private static var recordedRequests: [URLRequest] = []
+
+    static func reset(handler: @escaping Handler) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.handler = handler
+        recordedRequests = []
+    }
+
+    static func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        handler = nil
+        recordedRequests = []
+    }
+
+    static var requests: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedRequests
+    }
+
+    private static func extractBody(from request: URLRequest) -> Data? {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        let bufferSize = 4096
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
+        while stream.hasBytesAvailable {
+            let read = stream.read(&buffer, maxLength: bufferSize)
+            if read <= 0 { break }
+            data.append(buffer, count: read)
+        }
+        return data
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        var recorded = request
+        if recorded.httpBody == nil, let body = Self.extractBody(from: request) {
+            recorded.httpBody = body
+        }
+
+        Self.lock.lock()
+        Self.recordedRequests.append(recorded)
+        let currentHandler = Self.handler
+        Self.lock.unlock()
+
+        guard let currentHandler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+
+        do {
+            let (response, data) = try currentHandler(recorded)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private func makeTokenProvider(
+    validToken: @escaping @Sendable () async throws -> String,
+    forceRefresh: @escaping @Sendable () async throws -> String
+) -> SpotifyTokenProvider {
+    SpotifyTokenProvider(
+        validToken: validToken,
+        forceRefresh: { _ in try await forceRefresh() }
+    )
+}
+
+private func mockResponse(
+    url: URL = URL(string: "https://api.spotify.com/v1/me/playlists")!,
+    status: Int,
+    headers: [String: String] = [:]
+) -> HTTPURLResponse {
+    HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
+}
+
+private func makeMockSession() -> URLSession {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [MockURLProtocol.self]
+    configuration.urlCache = nil
+    return URLSession(configuration: configuration)
+}
+
+@Suite(.serialized) struct SpotifyWebAPIClientRetryTests {
+    @Test func unauthorized401ForcesRefreshAndRetriesOnceWithNewBearerToken() async throws {
+        let refreshCalls = TokenCounter()
+        let validCalls = TokenCounter()
+        let tokens = makeTokenProvider(
+            validToken: {
+                validCalls.increment()
+                return "old-token"
+            },
+            forceRefresh: {
+                refreshCalls.increment()
+                return "new-token"
+            }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { request in
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer old-token" {
+                return (mockResponse(status: 401), Data("{\"error\":{\"status\":401}}".utf8))
+            }
+            let body = """
+            {"items":[{"id":"p1","name":"Mix"}],"next":null,"total":1}
+            """
+            return (mockResponse(status: 200), Data(body.utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        let page = try await client.playlists()
+
+        #expect(page.itemList.count == 1)
+        #expect(page.itemList.first?.id == "p1")
+        #expect(validCalls.count == 1)
+        #expect(refreshCalls.count == 1)
+
+        let requests = MockURLProtocol.requests
+        #expect(requests.count == 2)
+        #expect(requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer old-token")
+        #expect(requests[1].value(forHTTPHeaderField: "Authorization") == "Bearer new-token")
+        #expect(requests[0].url?.path == "/v1/me/playlists")
+        #expect(requests[1].url?.path == "/v1/me/playlists")
+    }
+
+    @Test func repeated401AfterRefreshThrowsUnauthorizedWithoutInfiniteLoop() async throws {
+        let refreshCalls = TokenCounter()
+        let tokens = makeTokenProvider(
+            validToken: { "old-token" },
+            forceRefresh: {
+                refreshCalls.increment()
+                return "new-token"
+            }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { _ in
+            (mockResponse(status: 401), Data("unauthorized".utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        do {
+            _ = try await client.playlists()
+            Issue.record("Expected unauthorized error")
+        } catch let error as SpotifyAPIError {
+            #expect(error == .unauthorized)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+
+        #expect(refreshCalls.count == 1)
+        let requests = MockURLProtocol.requests
+        #expect(requests.count == 2)
+        #expect(requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer old-token")
+        #expect(requests[1].value(forHTTPHeaderField: "Authorization") == "Bearer new-token")
+    }
+
+    @Test func rateLimited429WithZeroRetryAfterRetriesAndSucceeds() async throws {
+        let attempts = TokenCounter()
+        let validCalls = TokenCounter()
+        let refreshCalls = TokenCounter()
+        let tokens = makeTokenProvider(
+            validToken: {
+                validCalls.increment()
+                return "token"
+            },
+            forceRefresh: {
+                refreshCalls.increment()
+                return "refreshed-token"
+            }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { _ in
+            if attempts.increment() == 1 {
+                return (
+                    mockResponse(status: 429, headers: ["Retry-After": "0"]),
+                    Data("rate limited".utf8)
+                )
+            }
+            return (mockResponse(status: 200), Data("[true]".utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        let liked = try await client.trackIsLiked(trackID: "track-1")
+
+        #expect(liked)
+        #expect(attempts.count == 2)
+        #expect(validCalls.count == 1)
+        #expect(refreshCalls.count == 0)
+        let requests = MockURLProtocol.requests
+        #expect(requests.count == 2)
+        #expect(requests[1].url?.path == "/v1/me/tracks/contains")
+        #expect(requests[1].url?.query == "ids=track-1")
+    }
+
+    @Test func likeAndUnlikeUsePutAndDeleteWithIDsQuery() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { _ in
+            (mockResponse(status: 200), Data())
+        }
+        defer { MockURLProtocol.reset() }
+
+        try await client.likeTrack(trackID: "t2")
+        try await client.unlikeTrack(trackID: "t2")
+
+        let requests = MockURLProtocol.requests
+        #expect(requests.count == 2)
+        #expect(requests[0].httpMethod == "PUT")
+        #expect(requests[1].httpMethod == "DELETE")
+        for request in requests {
+            #expect(request.url?.path == "/v1/me/tracks")
+            #expect(request.url?.query == "ids=t2")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token")
+        }
+    }
+
+    @Test func playSendsDeviceIDAndJSONBody() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { _ in
+            (mockResponse(status: 200), Data())
+        }
+        defer { MockURLProtocol.reset() }
+
+        try await client.play(
+            deviceID: "device-1",
+            contextURI: "spotify:playlist:p1",
+            offsetURI: "spotify:track:t3"
+        )
+
+        let requests = MockURLProtocol.requests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.httpMethod == "PUT")
+        #expect(request.url?.path == "/v1/me/player/play")
+        #expect(request.url?.query == "device_id=device-1")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token")
+
+        let body = try #require(request.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect((json["context_uri"] as? String) == "spotify:playlist:p1")
+        #expect(((json["offset"] as? [String: Any])?["uri"] as? String) == "spotify:track:t3")
+        #expect(json["uris"] == nil)
+    }
+
+    @Test func searchDecodesAndUsesTrackAlbumArtistTypes() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { _ in
+            let body = """
+            {"tracks":{"items":[{"id":"s1","uri":"spotify:track:s1","name":"Found","duration_ms":1000}]}}
+            """
+            return (mockResponse(status: 200), Data(body.utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        let result = try await client.search(query: "found song")
+        #expect(result.trackItems.first?.name == "Found")
+        #expect(result.albumItems.isEmpty)
+        #expect(result.artistItems.isEmpty)
+
+        let request = try #require(MockURLProtocol.requests.first)
+        let components = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) })
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(items["q"] == "found song")
+        #expect(items["type"] == "track,album,artist")
+        #expect(items["limit"] == "10")
+    }
+}
