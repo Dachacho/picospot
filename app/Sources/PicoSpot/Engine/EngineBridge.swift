@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Pure-Swift JSON parser & encoder for Spotify Soloist's local WebSocket API.
@@ -63,6 +64,12 @@ enum SoloistProtocol {
             }
             return []
 
+        case "options_changed":
+            if let options = json["options"] as? [String: Any] {
+                return [parseOptions(options)]
+            }
+            return []
+
         case "error":
             let msg = (json["message"] as? String)
                 ?? (json["error"] as? String)
@@ -99,7 +106,7 @@ enum SoloistProtocol {
             default: state = .stopped
             }
             let posDict = json["position"] as? [String: Any]
-            let posMs = uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0
+            let posMs = uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"])
             events.append(.playbackState(state, positionMs: posMs, durationMs: lastDurationMs))
         }
 
@@ -108,27 +115,31 @@ enum SoloistProtocol {
         }
 
         if let options = json["options"] as? [String: Any] {
-            let shuffle = (options["shuffle"] as? Bool)
-                ?? (options["shuffling_context"] as? Bool)
-                ?? false
-            let repeatMode: RepeatMode
-            if let repStr = options["repeat"] as? String {
-                switch repStr.lowercased() {
-                case "track": repeatMode = .track
-                case "context": repeatMode = .context
-                default: repeatMode = .off
-                }
-            } else if (options["repeating_track"] as? Bool) == true {
-                repeatMode = .track
-            } else if (options["repeating_context"] as? Bool) == true {
-                repeatMode = .context
-            } else {
-                repeatMode = .off
-            }
-            events.append(.modesChanged(shuffle: shuffle, repeatMode: repeatMode))
+            events.append(parseOptions(options))
         }
 
         return events
+    }
+
+    private static func parseOptions(_ options: [String: Any]) -> EngineEvent {
+        let shuffle = (options["shuffle"] as? Bool)
+            ?? (options["shuffling_context"] as? Bool)
+            ?? false
+        let repeatMode: RepeatMode
+        if let repStr = options["repeat"] as? String {
+            switch repStr.lowercased() {
+            case "track": repeatMode = .track
+            case "context": repeatMode = .context
+            default: repeatMode = .off
+            }
+        } else if (options["repeating_track"] as? Bool) == true {
+            repeatMode = .track
+        } else if (options["repeating_context"] as? Bool) == true {
+            repeatMode = .context
+        } else {
+            repeatMode = .off
+        }
+        return .modesChanged(shuffle: shuffle, repeatMode: repeatMode)
     }
 
     private static func parseEntityTrack(_ item: [String: Any]) -> EngineTrack? {
@@ -250,8 +261,10 @@ final class EngineBridge {
         return candidates.first { fm.isExecutableFile(atPath: $0.path) }
     }
 
-    static func setupAPIKey(_ apiKey: String, dataDir: String = EngineConfiguration.default.dataDir) throws {
-        guard let binary = findSoloistBinary() else {
+    static func setupAPIKey(_ apiKey: String,
+                            dataDir: String = EngineConfiguration.default.dataDir,
+                            binary: URL? = nil) throws {
+        guard let binary = binary ?? findSoloistBinary() else {
             throw EngineBridgeError.soloistBinaryNotFound
         }
         let fm = FileManager.default
@@ -286,13 +299,40 @@ final class EngineBridge {
         }
     }
 
+    private static func terminateStaleSoloistIfNeeded(dataDir: String) {
+        let pidURL = URL(fileURLWithPath: dataDir).appendingPathComponent("soloist.pid")
+        guard let raw = try? String(contentsOf: pidURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let pidInt = Int32(raw),
+              pidInt > 1,
+              pidInt != getpid(),
+              kill(pidInt, 0) == 0 else {
+            return
+        }
+        // Verify the PID is actually a `soloist` binary before signaling it.
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pidInt, &pathBuffer, UInt32(pathBuffer.count))
+        guard len > 0 else { return }
+        let execPath = String(decoding: pathBuffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        guard URL(fileURLWithPath: execPath).lastPathComponent == "soloist" else { return }
+
+        kill(pidInt, SIGTERM)
+        let deadline = Date().addingTimeInterval(0.8)
+        while kill(pidInt, 0) == 0 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if kill(pidInt, 0) == 0 {
+            kill(pidInt, SIGKILL)
+        }
+    }
+
     // MARK: Lifecycle
 
     func start(apiKey: String? = nil) {
         guard !isShutdown else { return }
         disconnect()
 
-        guard let binary = Self.findSoloistBinary() else {
+        guard let binary = configuration.binaryURL ?? Self.findSoloistBinary() else {
             emit(.error(code: -1, message: EngineBridgeError.soloistBinaryNotFound.localizedDescription))
             emit(.connectionChanged(.disconnected, deviceID: nil))
             return
@@ -307,9 +347,13 @@ final class EngineBridge {
             return
         }
 
+        // Terminate any orphaned soloist left behind by a prior crash/force-quit
+        // so `.lock` does not block `setup-api-key` or process startup.
+        Self.terminateStaleSoloistIfNeeded(dataDir: configuration.dataDir)
+
         if let apiKey, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             do {
-                try Self.setupAPIKey(apiKey, dataDir: configuration.dataDir)
+                try Self.setupAPIKey(apiKey, dataDir: configuration.dataDir, binary: binary)
             } catch {
                 emit(.error(code: -1, message: error.localizedDescription))
                 return
@@ -559,6 +603,15 @@ final class EngineBridge {
         self.wsSession = session
         self.wsTask = task
         task.resume()
+
+        if deviceID == nil || deviceID?.isEmpty == true {
+            let deviceIDURL = URL(fileURLWithPath: configuration.dataDir).appendingPathComponent(".device_id")
+            if let persistedID = try? String(contentsOf: deviceIDURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !persistedID.isEmpty {
+                deviceID = persistedID
+            }
+        }
 
         isConnected = true
         emit(.connectionChanged(.connected, deviceID: deviceID))

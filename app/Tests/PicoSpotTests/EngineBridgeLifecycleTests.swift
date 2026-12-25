@@ -104,5 +104,21 @@ import Testing
         #expect(events.contains(.playbackState(.playing, positionMs: 45_000, durationMs: 213_000)))
         #expect(events.contains(.volumeChanged(SoloistProtocol.rawVolume(from: 80))))
         #expect(events.contains(.modesChanged(shuffle: true, repeatMode: .context)))
+
+        // `playback_changed` omits `position` and must emit `positionMs: nil` (never 0).
+        let changedEvents = SoloistProtocol.parseEvents(
+            from: #"{"type":"playback_changed","status":"paused"}"#,
+            lastTrackURI: &lastURI,
+            lastDurationMs: &lastDuration
+        )
+        #expect(changedEvents == [.playbackState(.paused, positionMs: nil, durationMs: 213_000)])
+
+        // `options_changed` updates shuffle/repeat independently of `playback_state`.
+        let optionsEvents = SoloistProtocol.parseEvents(
+            from: #"{"type":"options_changed","options":{"shuffle":false,"repeat":"track"}}"#,
+            lastTrackURI: &lastURI,
+            lastDurationMs: &lastDuration
+        )
+        #expect(optionsEvents == [.modesChanged(shuffle: false, repeatMode: .track)])
     }
 }

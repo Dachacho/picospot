@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import MediaPlayer
 
 @MainActor
@@ -25,8 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var shuffle = false
     private var repeatMode: RepeatMode = .off
     private var isLiked = false
+    private var persistentStatusError: String?
     private var artworkTask: Task<Void, Never>?
     private var signInTask: Task<Void, Never>?
+    private var sigtermSource: DispatchSourceSignal?
 
     override init() {
         let keychain = KeychainStore()
@@ -73,12 +76,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             object: nil
         )
 
+        signal(SIGTERM, SIG_IGN)
+        let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        termSource.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        termSource.resume()
+        sigtermSource = termSource
+
         Task { [weak self] in
             await self?.bootstrapAuth()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         signInTask?.cancel()
         artworkTask?.cancel()
         popoverVC.handlePopoverClosed()
@@ -174,9 +187,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func startSoloistIfConfigured() async {
         let key = await auth.storedSoloistAPIKey()
         if let key, !key.isEmpty {
+            persistentStatusError = nil
             engine?.start(apiKey: key)
         } else {
-            popoverVC.showError("No Soloist API key set yet. Click the gear icon → \"Set Soloist API Key…\" to enable lossless playback.")
+            let msg = "No Soloist API key set yet. Click the gear icon → \"Set Soloist API Key…\" to enable lossless playback."
+            persistentStatusError = msg
+            popoverVC.showError(msg)
         }
     }
 
@@ -220,6 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         positionMs = 0
         durationMs = 0
         isLiked = false
+        persistentStatusError = nil
         artworkTask?.cancel()
         artworkTask = nil
 
@@ -278,20 +295,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .authStateChanged(let loggedIn):
             soloistLoggedIn = loggedIn
             if loggedIn {
+                persistentStatusError = nil
                 popoverVC.showError("")
             } else if isSignedIn {
-                popoverVC.showError("Open Spotify on your phone once and select \"PicoSpot\" in Connect devices to pair audio.")
+                let msg = "Open Spotify on your phone once and select \"PicoSpot\" in Connect devices to pair audio."
+                persistentStatusError = msg
+                popoverVC.showError(msg)
             }
 
         case .playbackState(let state, let position, let duration):
             playbackState = state
-            positionMs = position
+            if let position {
+                positionMs = position
+            }
             if duration > 0 {
                 durationMs = duration
             }
             popoverVC.setPlaybackState(state, positionMs: position, durationMs: duration)
             mediaKeys.setPlaybackState(state)
-            mediaKeys.setPosition(position, durationMs: durationMs)
+            if let position {
+                mediaKeys.setPosition(position, durationMs: durationMs)
+            }
             statusBar.setPlaying(state == .playing)
 
         case .trackChanged(let track):
@@ -326,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .error(let code, let message):
             fputs("[PicoSpot] engine error (\(code)): \(message)\n", stderr)
             if isSignedIn {
+                persistentStatusError = message
                 popoverVC.showError(message)
             } else {
                 popoverVC.showOnboardingError(message)
@@ -491,6 +516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverWillShow(_ notification: Notification) {
         popoverVC.handlePopoverWillShow()
+        if isSignedIn, let persistentStatusError {
+            popoverVC.showError(persistentStatusError)
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {

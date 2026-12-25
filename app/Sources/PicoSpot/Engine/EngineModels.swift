@@ -5,6 +5,7 @@ struct EngineConfiguration: Sendable, Equatable {
     var dataDir: String
     var cacheDir: String
     var initialVolume: UInt16
+    var binaryURL: URL? = nil
 
     static var `default`: EngineConfiguration {
         let fm = FileManager.default
@@ -16,7 +17,8 @@ struct EngineConfiguration: Sendable, Equatable {
             deviceName: "PicoSpot",
             dataDir: appSupport.appendingPathComponent("PicoSpot/soloist-data").path,
             cacheDir: caches.appendingPathComponent("PicoSpot/soloist-cache").path,
-            initialVolume: 52428
+            initialVolume: 52428,
+            binaryURL: nil
         )
     }
 }
@@ -58,7 +60,7 @@ struct EngineTrack: Sendable, Equatable {
 enum EngineEvent: Sendable, Equatable {
     case connectionChanged(ConnectionState, deviceID: String?)
     case authStateChanged(loggedIn: Bool)
-    case playbackState(PlaybackState, positionMs: UInt32, durationMs: UInt32)
+    case playbackState(PlaybackState, positionMs: UInt32?, durationMs: UInt32)
     case trackChanged(EngineTrack)
     case positionSync(positionMs: UInt32, durationMs: UInt32)
     case volumeChanged(UInt16)

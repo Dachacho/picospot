@@ -322,36 +322,42 @@ final class PopoverViewController: NSViewController {
 
     private func updateStatusLabel() {
         let text: String
-        if !rows.isEmpty {
-            text = ""
-        } else {
-            switch currentTab {
-            case .playlists:
-                if let detail = playlistDetail {
+        switch currentTab {
+        case .playlists:
+            if let detail = playlistDetail {
+                if !detail.tracks.isEmpty {
+                    text = ""
+                } else {
                     text = detail.loading ? "Loading tracks…" : "No tracks in this playlist"
-                } else if playlistsLoading {
-                    text = "Loading playlists…"
-                } else if playlistsLoaded {
-                    text = "No playlists found"
-                } else {
-                    text = ""
                 }
-            case .liked:
-                if likedLoading {
-                    text = "Loading liked songs…"
-                } else if likedLoaded {
-                    text = "No liked songs found"
-                } else {
-                    text = ""
-                }
-            case .search:
-                if searchTask != nil {
-                    text = "Searching…"
-                } else if currentSearchQuery.isEmpty {
-                    text = "Type to search tracks, albums, or artists"
-                } else {
-                    text = "No results for \"\(currentSearchQuery)\""
-                }
+            } else if !rows.isEmpty {
+                text = ""
+            } else if playlistsLoading {
+                text = "Loading playlists…"
+            } else if playlistsLoaded {
+                text = "No playlists found"
+            } else {
+                text = ""
+            }
+        case .liked:
+            if !rows.isEmpty {
+                text = ""
+            } else if likedLoading {
+                text = "Loading liked songs…"
+            } else if likedLoaded {
+                text = "No liked songs found"
+            } else {
+                text = ""
+            }
+        case .search:
+            if !rows.isEmpty {
+                text = ""
+            } else if searchTask != nil {
+                text = "Searching…"
+            } else if currentSearchQuery.isEmpty {
+                text = "Type to search tracks, albums, or artists"
+            } else {
+                text = "No results for \"\(currentSearchQuery)\""
             }
         }
         statusLabel.stringValue = text
@@ -446,15 +452,17 @@ final class PopoverViewController: NSViewController {
         nowPlaying.setArtwork(image)
     }
 
-    func setPlaybackState(_ state: PlaybackState, positionMs: UInt32, durationMs: UInt32) {
+    func setPlaybackState(_ state: PlaybackState, positionMs: UInt32?, durationMs: UInt32) {
         playbackState = state
         if durationMs > 0 {
             currentDurationMs = durationMs
             nowPlaying.setDuration(durationMs)
         }
-        currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)
+        if let positionMs {
+            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)
+            nowPlaying.setPosition(currentPositionMs)
+        }
         nowPlaying.setPlaybackState(state)
-        nowPlaying.setPosition(currentPositionMs)
         updateProgressTimer()
     }
 
@@ -677,6 +685,7 @@ final class PopoverViewController: NSViewController {
         let offset = detail.nextOffset ?? 0
         detail.loading = true
         playlistDetail = detail
+        updateStatusLabel()
         let playlist = detail.playlist
         let epoch = dataEpoch
         let taskID = UUID()
@@ -702,12 +711,14 @@ final class PopoverViewController: NSViewController {
                     self.tableView.reloadData()
                     self.restoreSelectionOrFirst(previous)
                 }
+                self.updateStatusLabel()
             } catch is CancellationError {
                 guard self.dataEpoch == epoch else { return }
                 if var current = self.playlistDetail, current.playlist.id == playlist.id {
                     current.loading = false
                     self.playlistDetail = current
                 }
+                self.updateStatusLabel()
             } catch {
                 guard self.dataEpoch == epoch else { return }
                 if var current = self.playlistDetail, current.playlist.id == playlist.id {
@@ -715,6 +726,7 @@ final class PopoverViewController: NSViewController {
                     self.playlistDetail = current
                 }
                 self.showError(error.localizedDescription)
+                self.updateStatusLabel()
             }
         }
         dataTasks.append(TrackedDataTask(id: taskID, task: task))
@@ -821,6 +833,7 @@ final class PopoverViewController: NSViewController {
         )
         rows = [.back(playlist.name)]
         tableView.reloadData()
+        updateStatusLabel()
         loadMorePlaylistTracks()
     }
 
@@ -829,6 +842,7 @@ final class PopoverViewController: NSViewController {
         rows = playlists.map { .playlist($0) }
         tableView.reloadData()
         selectedFirstIfNeeded()
+        updateStatusLabel()
         if !playlistsLoaded && !playlistsLoading {
             loadPlaylists(reset: true)
         }
@@ -963,9 +977,17 @@ final class PopoverViewController: NSViewController {
         case 36, 76: // return / enter
             activateSelectedRow()
             return nil
+        case 123: // left arrow
+            if searchField.stringValue.isEmpty, currentTab == .playlists, playlistDetail != nil {
+                exitPlaylist()
+                return nil
+            }
+            return event
         case 53: // escape
             if !searchField.stringValue.isEmpty {
                 clearSearch()
+            } else if currentTab == .playlists, playlistDetail != nil {
+                exitPlaylist()
             } else {
                 actions.onRequestClose()
             }
@@ -994,6 +1016,7 @@ extension PopoverViewController: NSSearchFieldDelegate {
             lastSearchRows = []
             rows = []
             tableView.reloadData()
+            updateStatusLabel()
             return
         }
         scheduleSearch(query: query, debounce: true)
