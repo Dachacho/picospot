@@ -32,6 +32,7 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("Network"),
+                .linkedFramework("SystemConfiguration"),
             ]
         ),
         .testTarget(

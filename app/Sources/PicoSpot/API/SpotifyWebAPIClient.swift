@@ -1,0 +1,281 @@
+import Foundation
+
+enum SpotifyAPIError: LocalizedError, Equatable {
+    case invalidURL
+    case invalidResponse
+    case unauthorized
+    case httpError(status: Int, body: String)
+    case rateLimited
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Could not build the Spotify Web API request."
+        case .invalidResponse:
+            return "Spotify returned an invalid response."
+        case .unauthorized:
+            return "Spotify authorization expired. Please sign in again."
+        case .httpError(let status, let body):
+            if status == 403 {
+                return "Spotify said this action is not allowed for this account (Premium is required for playback). \(body)"
+            }
+            return "Spotify request failed (HTTP \(status)): \(body)"
+        case .rateLimited:
+            return "Spotify rate limit reached. Please try again shortly."
+        }
+    }
+}
+
+struct SpotifyTokenProvider: Sendable {
+    let validToken: @Sendable () async throws -> String
+    let forceRefresh: @Sendable (String) async throws -> String
+
+    init(auth: AuthManager) {
+        self.validToken = { try await auth.validAccessToken() }
+        self.forceRefresh = { staleToken in
+            try await auth.forceRefreshAccessToken(staleToken: staleToken)
+        }
+    }
+
+    init(validToken: @escaping @Sendable () async throws -> String,
+         forceRefresh: @escaping @Sendable (String) async throws -> String) {
+        self.validToken = validToken
+        self.forceRefresh = forceRefresh
+    }
+}
+
+/// Stateless, thread-safe Spotify Web API client. All mutable token state lives
+/// in `AuthManager`; this type only builds requests and decodes responses.
+final class SpotifyWebAPIClient: Sendable {
+    static let baseURL = URL(string: "https://api.spotify.com")!
+
+    private let session: URLSession
+    private let tokens: SpotifyTokenProvider
+    private let baseURL: URL
+
+    init(tokens: SpotifyTokenProvider,
+         session: URLSession? = nil,
+         baseURL: URL = SpotifyWebAPIClient.baseURL) {
+        self.tokens = tokens
+        self.baseURL = baseURL
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.default
+            config.urlCache = URLCache(memoryCapacity: 512 * 1024, diskCapacity: 0)
+            config.requestCachePolicy = .useProtocolCachePolicy
+            self.session = URLSession(configuration: config)
+        }
+    }
+
+    // MARK: Endpoint URL builders (also unit-tested)
+
+    static func searchURL(query: String, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/search"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "type", value: "track,album,artist"),
+            // 2026 Personal Tier returns at most 10 items per type. Always request 10.
+            URLQueryItem(name: "limit", value: "10"),
+        ]
+        return components?.url
+    }
+
+    static func playlistsURL(offset: Int, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/playlists"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        return components?.url
+    }
+
+    static func playlistTracksURL(playlistID: String, offset: Int, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("v1/playlists/\(playlistID)/tracks"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(offset)),
+            URLQueryItem(
+                name: "fields",
+                value: "items(track(id,uri,name,duration_ms,artists(name),album(name,images))),next"
+            ),
+        ]
+        return components?.url
+    }
+
+    static func likedSongsURL(offset: Int, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/tracks"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        return components?.url
+    }
+
+    static func containsURL(trackID: String, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/tracks/contains"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "ids", value: trackID)]
+        return components?.url
+    }
+
+    static func tracksMutationURL(trackID: String, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/tracks"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "ids", value: trackID)]
+        return components?.url
+    }
+
+    static func playURL(deviceID: String, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/player/play"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "device_id", value: deviceID)]
+        return components?.url
+    }
+
+    // MARK: API Methods
+
+    func search(query: String) async throws -> SpotifySearchResponse {
+        guard let url = Self.searchURL(query: query, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        return try Self.decode(SpotifySearchResponse.self, from: data)
+    }
+
+    func playlists(offset: Int = 0) async throws -> Paging<SpotifyPlaylist> {
+        guard let url = Self.playlistsURL(offset: offset, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        return try Self.decode(Paging<SpotifyPlaylist>.self, from: data)
+    }
+
+    func playlistTracks(playlistID: String, offset: Int = 0) async throws -> Paging<SpotifyPlaylistTrackItem> {
+        guard let url = Self.playlistTracksURL(playlistID: playlistID, offset: offset, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        return try Self.decode(Paging<SpotifyPlaylistTrackItem>.self, from: data)
+    }
+
+    func likedSongs(offset: Int = 0) async throws -> Paging<SpotifySavedTrack> {
+        guard let url = Self.likedSongsURL(offset: offset, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        return try Self.decode(Paging<SpotifySavedTrack>.self, from: data)
+    }
+
+    func trackIsLiked(trackID: String) async throws -> Bool {
+        guard let url = Self.containsURL(trackID: trackID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        let values = try Self.decode([Bool].self, from: data)
+        return values.first ?? false
+    }
+
+    func likeTrack(trackID: String) async throws {
+        guard let url = Self.tracksMutationURL(trackID: trackID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        _ = try await execute(makeRequest(url: url, method: "PUT"))
+    }
+
+    func unlikeTrack(trackID: String) async throws {
+        guard let url = Self.tracksMutationURL(trackID: trackID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        _ = try await execute(makeRequest(url: url, method: "DELETE"))
+    }
+
+    func play(deviceID: String, contextURI: String? = nil, uris: [String]? = nil, offsetURI: String? = nil) async throws {
+        guard let url = Self.playURL(deviceID: deviceID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let payload = SpotifyPlaybackRequest(
+            contextURI: contextURI,
+            uris: uris,
+            offset: offsetURI.map { SpotifyPlaybackOffset(uri: $0) }
+        )
+        var request = makeRequest(url: url, method: "PUT")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(payload)
+        _ = try await execute(request)
+    }
+
+    // MARK: Retry / error handling
+
+    static func retryDelay(from response: HTTPURLResponse,
+                           now: Date = Date()) -> TimeInterval? {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After") else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if let seconds = TimeInterval(trimmed) {
+            // Cap long server-requested sleeps so the UI request doesn't hang.
+            return min(max(0, seconds), 60)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = formatter.date(from: trimmed) {
+            return min(max(0, date.timeIntervalSince(now)), 60)
+        }
+        return nil
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        try JSONDecoder().decode(type, from: data)
+    }
+
+    private func makeRequest(url: URL, method: String) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    private func execute(_ baseRequest: URLRequest) async throws -> Data {
+        var token = try await tokens.validToken()
+        var didRefresh = false
+        var rateLimitAttempts = 0
+
+        while true {
+            var request = baseRequest
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch {
+                throw error
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw SpotifyAPIError.invalidResponse
+            }
+
+            switch http.statusCode {
+            case 200..<300:
+                return data
+            case 401 where !didRefresh:
+                didRefresh = true
+                token = try await tokens.forceRefresh(token)
+            case 429 where rateLimitAttempts < 2:
+                rateLimitAttempts += 1
+                let delay = Self.retryDelay(from: http) ?? 1
+                if delay > 0 {
+                    try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                }
+            default:
+                if http.statusCode == 401 {
+                    throw SpotifyAPIError.unauthorized
+                }
+                let body = String(data: data, encoding: .utf8) ?? ""
+                throw SpotifyAPIError.httpError(status: http.statusCode, body: body)
+            }
+        }
+    }
+}

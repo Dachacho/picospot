@@ -1,0 +1,176 @@
+import AppKit
+import MediaPlayer
+
+/// Integrates with F7/F8/F9 media keys, AirPods, Lock Screen and Control Center.
+@MainActor
+final class MediaKeyController: NSObject {
+    var onPlay: (() -> Void)?
+    var onPause: (() -> Void)?
+    var onPlayPause: (() -> Void)?
+    var onNext: (() -> Void)?
+    var onPrevious: (() -> Void)?
+    var onSeek: ((UInt32) -> Void)?
+
+    private var title: String?
+    private var artist: String?
+    private var album: String?
+    private var durationMs: UInt32 = 0
+    private var elapsedMs: UInt32 = 0
+    private var playbackState: PlaybackState = .stopped
+    private var artwork: NSImage?
+    private var commandsRegistered = false
+
+    override init() {
+        super.init()
+        registerCommands()
+    }
+
+    func registerCommands() {
+        guard !commandsRegistered else { return }
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget(self, action: #selector(handlePlay(_:)))
+
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget(self, action: #selector(handlePause(_:)))
+
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget(self, action: #selector(handleTogglePlayPause(_:)))
+
+        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.addTarget(self, action: #selector(handleNext(_:)))
+
+        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.addTarget(self, action: #selector(handlePrevious(_:)))
+
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget(self, action: #selector(handleChangePosition(_:)))
+
+        commandsRegistered = true
+    }
+
+    func unregisterCommands() {
+        guard commandsRegistered else { return }
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.removeTarget(self)
+        center.pauseCommand.removeTarget(self)
+        center.togglePlayPauseCommand.removeTarget(self)
+        center.nextTrackCommand.removeTarget(self)
+        center.previousTrackCommand.removeTarget(self)
+        center.changePlaybackPositionCommand.removeTarget(self)
+        commandsRegistered = false
+    }
+
+    // MARK: Now Playing Info
+
+    func updateTrack(_ track: EngineTrack?) {
+        title = track?.title
+        artist = track?.artist
+        album = track?.album
+        durationMs = track?.durationMs ?? 0
+        elapsedMs = 0
+        artwork = nil
+        pushNowPlayingInfo()
+    }
+
+    func setArtwork(_ image: NSImage?) {
+        artwork = image
+        pushNowPlayingInfo()
+    }
+
+    func setPlaybackState(_ state: PlaybackState) {
+        playbackState = state
+        MPNowPlayingInfoCenter.default().playbackState = Self.nowPlayingState(for: state)
+        pushNowPlayingInfo()
+    }
+
+    func setPosition(_ positionMs: UInt32, durationMs: UInt32) {
+        elapsedMs = positionMs
+        if durationMs > 0 {
+            self.durationMs = durationMs
+        }
+        pushNowPlayingInfo()
+    }
+
+    func clear() {
+        title = nil
+        artist = nil
+        album = nil
+        durationMs = 0
+        elapsedMs = 0
+        artwork = nil
+        playbackState = .stopped
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+    }
+
+    private func pushNowPlayingInfo() {
+        guard let title, !title.isEmpty else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: artist ?? "",
+            MPMediaItemPropertyAlbumTitle: album ?? "",
+            MPMediaItemPropertyPlaybackDuration: Double(durationMs) / 1000.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(elapsedMs) / 1000.0,
+            MPNowPlayingInfoPropertyPlaybackRate: playbackState == .playing ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+        ]
+        if let artwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = Self.nowPlayingState(for: playbackState)
+    }
+
+    private static func nowPlayingState(for state: PlaybackState) -> MPNowPlayingPlaybackState {
+        switch state {
+        case .playing:
+            return .playing
+        case .paused, .loading:
+            return .paused
+        case .stopped:
+            return .stopped
+        }
+    }
+
+    // MARK: Remote Command Handlers
+
+    @objc private func handlePlay(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onPlay?()
+        return .success
+    }
+
+    @objc private func handlePause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onPause?()
+        return .success
+    }
+
+    @objc private func handleTogglePlayPause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onPlayPause?()
+        return .success
+    }
+
+    @objc private func handleNext(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onNext?()
+        return .success
+    }
+
+    @objc private func handlePrevious(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        onPrevious?()
+        return .success
+    }
+
+    @objc private func handleChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+            return .commandFailed
+        }
+        let ms = UInt32(max(0, positionEvent.positionTime * 1000.0))
+        elapsedMs = ms
+        onSeek?(ms)
+        return .success
+    }
+}
