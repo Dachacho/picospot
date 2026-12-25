@@ -32,13 +32,18 @@ struct KeychainStore: Sendable {
     }
 
     let service: String
-    private let fileURL: URL
+    let fileURL: URL
 
-    init(service: String = KeychainStore.defaultService) {
+    init(service: String = KeychainStore.defaultService, directoryURL: URL? = nil) {
         self.service = service
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        let dir = appSupport.appendingPathComponent("PicoSpot", isDirectory: true)
+        let dir: URL
+        if let directoryURL {
+            dir = directoryURL
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+            dir = appSupport.appendingPathComponent("PicoSpot", isDirectory: true)
+        }
         let filename = service == Self.defaultService ? "credentials.json" : "\(service).json"
         self.fileURL = dir.appendingPathComponent(filename)
     }

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    name: Build, Test & Mutate (macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Run unit & integration tests
+        working-directory: app
+        run: swift test
+
+      - name: Build release .app & check 18 MB budget
+        run: |
+          ./scripts/build.sh release
+          SIZE_KB=$(du -sk dist/PicoSpot.app | awk '{print $1}')
+          echo "Release bundle size: ${SIZE_KB} KB"
+          if (( SIZE_KB > 18432 )); then
+            echo "::error::dist/PicoSpot.app exceeds 18 MB budget (${SIZE_KB} KB)"
+            exit 1
+          fi
+
+      - name: Run mutation tests
+        run: ./scripts/mutate.sh

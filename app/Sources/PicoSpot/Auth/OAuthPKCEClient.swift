@@ -64,6 +64,12 @@ struct OAuthPKCEClient: Sendable {
     static let authorizeEndpoint = "https://accounts.spotify.com/authorize"
     static let tokenEndpoint = "https://accounts.spotify.com/api/token"
 
+    private let customSession: URLSession?
+
+    init(session: URLSession? = nil) {
+        self.customSession = session
+    }
+
     static let scopes: [String] = [
         "user-read-playback-state",
         "user-modify-playback-state",
@@ -189,10 +195,22 @@ struct OAuthPKCEClient: Sendable {
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Self.formEncoded(fields).data(using: .utf8)
 
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 30
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
+        let session: URLSession
+        let shouldInvalidate: Bool
+        if let customSession {
+            session = customSession
+            shouldInvalidate = false
+        } else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 30
+            session = URLSession(configuration: configuration)
+            shouldInvalidate = true
+        }
+        defer {
+            if shouldInvalidate {
+                session.finishTasksAndInvalidate()
+            }
+        }
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {

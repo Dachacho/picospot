@@ -33,9 +33,18 @@ Pure **AppKit (Swift)** frontend + headless **Spotify Soloist** audio engine dri
   - `EngineBridge` launches the local headless `soloist` process with `-w 127.0.0.1:0`, waits for its `ws.port` file, and drives playback over Soloist's local WebSocket JSON protocol.
 - **`scripts/`** — Release `.app` packager (`build.sh`) and RAM/CPU/footprint benchmark script (`bench.sh`).
 
-## Build & Benchmark
+## Build, Test & Benchmark
 
 ```bash
+# Run unit + integration tests (real process/WS & credential store)
+(cd app && swift test)
+
+# Run mutation tests against core protocol, API, and auth logic
+./scripts/mutate.sh
+
+# Run live E2E verification against your real Spotify account & Soloist
+./scripts/e2e.sh
+
 # Build release .app bundle into ./dist/PicoSpot.app
 ./scripts/build.sh release
 
