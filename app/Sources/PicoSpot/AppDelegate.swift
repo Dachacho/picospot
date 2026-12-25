@@ -133,6 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onCycleRepeat: { [weak self] in self?.cycleRepeat() },
             onToggleLike: { [weak self] in self?.toggleLike() },
             onSettings: { [weak self] in self?.statusBar.showMenu() },
+            onSetSoloistKey: { [weak self] in self?.promptForSoloistAPIKey() },
             onRequestClose: { [weak self] in self?.closePopover() }
         )
     }
@@ -190,9 +191,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             persistentStatusError = nil
             engine?.start(apiKey: key)
         } else {
-            let msg = "No Soloist API key set yet. Click the gear icon → \"Set Soloist API Key…\" to enable lossless playback."
+            let msg = "Add a Soloist API key to play music."
             persistentStatusError = msg
-            popoverVC.showError(msg)
+            popoverVC.showError(msg, actionTitle: "Set Key…") { [weak self] in
+                self?.promptForSoloistAPIKey()
+            }
         }
     }
 
@@ -395,7 +398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func playDirectly(uri: String) {
         guard let engine, engine.isConnected else {
-            popoverVC.showError("Soloist audio engine is not connected. Click the gear icon → \"Set Soloist API Key…\".")
+            popoverVC.showError("Add a Soloist API key to play music.", actionTitle: "Set Key…") { [weak self] in
+                self?.promptForSoloistAPIKey()
+            }
             return
         }
         guard soloistLoggedIn else {
@@ -517,7 +522,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverWillShow(_ notification: Notification) {
         popoverVC.handlePopoverWillShow()
         if isSignedIn, let persistentStatusError {
-            popoverVC.showError(persistentStatusError)
+            if persistentStatusError.contains("Soloist API key") {
+                popoverVC.showError(persistentStatusError, actionTitle: "Set Key…") { [weak self] in
+                    self?.promptForSoloistAPIKey()
+                }
+            } else {
+                popoverVC.showError(persistentStatusError)
+            }
         }
     }
 

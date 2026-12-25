@@ -1,40 +1,49 @@
 import AppKit
 
-/// Bottom Now Playing dock (~136 pt): artwork, metadata, scrub bar, transport,
-/// volume, shuffle/repeat/like and settings.
+/// Top playback region (340 × 197 pt) matching DESIGN.md:
+/// header wordmark + Actions ⌘K, 52×52 cover, single-line metadata + neutral heart,
+/// 71-tick precision scrubber with orange playhead, mono timestamps, and quiet transport.
 @MainActor
 final class NowPlayingView: NSView {
     var onPlayPause: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onNext: (() -> Void)?
     var onSeek: ((UInt32) -> Void)?
-    var onVolumeChange: ((UInt16) -> Void)?
-    var onToggleShuffle: (() -> Void)?
-    var onCycleRepeat: (() -> Void)?
     var onToggleLike: (() -> Void)?
-    var onSettings: (() -> Void)?
+    var onOpenActions: (() -> Void)?
 
+    // Header
+    private let headerBars = PlaybackBarsView()
+    private let wordmarkLabel = NSTextField(labelWithString: "picospot")
+    private let actionsTrigger = ActionsHeaderButton()
+
+    // Cover & Metadata
+    private let coverContainer = NSView()
     private let artworkView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "Not Playing")
     private let artistLabel = NSTextField(labelWithString: "")
-    private let heartButton = NSButton()
-    private let currentTimeLabel = NSTextField(labelWithString: "0:00")
-    private let durationTimeLabel = NSTextField(labelWithString: "0:00")
-    private let scrubSlider = NSSlider()
-    private let shuffleButton = NSButton()
-    private let previousButton = NSButton()
-    private let playPauseButton = NSButton()
-    private let nextButton = NSButton()
-    private let repeatButton = NSButton()
-    private let volumeSlider = NSSlider()
-    private let settingsButton = NSButton()
+    private let heartButton = QuietSymbolButton()
 
+    // Timeline
+    private let scrubber = TickScrubberView()
+    private let currentTimeLabel = NSTextField(labelWithString: "0:00")
+    private let durationTimeLabel = NSTextField(labelWithString: "—")
+
+    // Transport
+    private let previousButton = QuietSymbolButton()
+    private let playPauseButton = QuietSymbolButton()
+    private let nextButton = QuietSymbolButton()
+
+    // Divider
+    private let divider = HairlineView()
+
+    private var hasTrack = false
     private var durationMs: UInt32 = 0
     private var positionMs: UInt32 = 0
     private var isPlaying = false
     private var isLiked = false
-    private var shuffleOn = false
-    private var repeatMode: RepeatMode = .off
+
+    override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -47,247 +56,232 @@ final class NowPlayingView: NSView {
     }
 
     private func setupViews() {
-        artworkView.wantsLayer = true
-        artworkView.layer?.cornerRadius = 6
-        artworkView.layer?.masksToBounds = true
+        wantsLayer = true
+
+        // Header (center y = 23)
+        headerBars.barColor = PicoSpotTheme.primaryInk
+        headerBars.isExpanded = false
+        headerBars.frame = NSRect(x: 19, y: 16, width: 14, height: 14)
+        addSubview(headerBars)
+
+        wordmarkLabel.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        wordmarkLabel.textColor = PicoSpotTheme.primaryInk
+        wordmarkLabel.setAccessibilityLabel("PicoSpot")
+        wordmarkLabel.frame = NSRect(x: 40, y: 15, width: 120, height: 17)
+        addSubview(wordmarkLabel)
+
+        actionsTrigger.frame = NSRect(x: 219, y: 7, width: 112, height: 32)
+        actionsTrigger.onClick = { [weak self] in self?.onOpenActions?() }
+        actionsTrigger.toolTip = "Actions (⌘K)"
+        addSubview(actionsTrigger)
+
+        // Cover (x 19, y 56, 52×52, radius 4, fine inner edge)
+        coverContainer.wantsLayer = true
+        coverContainer.layer?.cornerRadius = 4
+        coverContainer.layer?.masksToBounds = true
+        coverContainer.layer?.borderWidth = 0.7
+        coverContainer.frame = NSRect(x: 19, y: 56, width: 52, height: 52)
+        addSubview(coverContainer)
+
         artworkView.imageScaling = .scaleProportionallyUpOrDown
         artworkView.imageFrameStyle = .none
-        artworkView.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)
-        artworkView.contentTintColor = .tertiaryLabelColor
-        artworkView.translatesAutoresizingMaskIntoConstraints = false
+        artworkView.frame = coverContainer.bounds
+        artworkView.autoresizingMask = [.width, .height]
+        coverContainer.addSubview(artworkView)
 
-        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        // Metadata (x 86, title y 72, artist y 94, 192 pt width)
+        titleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+        titleLabel.textColor = PicoSpotTheme.primaryInk
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.frame = NSRect(x: 86, y: 60, width: 192, height: 24)
+        addSubview(titleLabel)
 
-        artistLabel.font = .systemFont(ofSize: 11)
-        artistLabel.textColor = .secondaryLabelColor
+        artistLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        artistLabel.textColor = PicoSpotTheme.secondaryText
         artistLabel.lineBreakMode = .byTruncatingTail
         artistLabel.maximumNumberOfLines = 1
-        artistLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        artistLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        configureSymbolButton(heartButton, symbol: "heart", action: #selector(heartPressed))
-        heartButton.toolTip = "Like / Unlike"
-
-        for label in [currentTimeLabel, durationTimeLabel] {
-            label.font = .monospacedDigitSystemFont(ofSize: 9, weight: .regular)
-            label.textColor = .secondaryLabelColor
-            label.alignment = .center
-            label.translatesAutoresizingMaskIntoConstraints = false
-            label.setContentHuggingPriority(.required, for: .horizontal)
-            label.setContentCompressionResistancePriority(.required, for: .horizontal)
-        }
-
-        scrubSlider.minValue = 0
-        scrubSlider.maxValue = 1
-        scrubSlider.doubleValue = 0
-        scrubSlider.isContinuous = false
-        scrubSlider.controlSize = .small
-        scrubSlider.target = self
-        scrubSlider.action = #selector(scrubChanged)
-        scrubSlider.translatesAutoresizingMaskIntoConstraints = false
-
-        configureSymbolButton(shuffleButton, symbol: "shuffle", action: #selector(shufflePressed))
-        configureSymbolButton(previousButton, symbol: "backward.fill", action: #selector(previousPressed))
-        configureSymbolButton(playPauseButton, symbol: "play.fill", action: #selector(playPausePressed))
-        configureSymbolButton(nextButton, symbol: "forward.fill", action: #selector(nextPressed))
-        configureSymbolButton(repeatButton, symbol: "repeat", action: #selector(repeatPressed))
-        playPauseButton.toolTip = "Play / Pause"
-        shuffleButton.toolTip = "Shuffle"
-        repeatButton.toolTip = "Repeat"
-        previousButton.toolTip = "Previous"
-        nextButton.toolTip = "Next"
-
-        let speakerImage = NSImageView()
-        speakerImage.image = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: "Volume")
-        speakerImage.contentTintColor = .secondaryLabelColor
-        speakerImage.translatesAutoresizingMaskIntoConstraints = false
-        speakerImage.widthAnchor.constraint(equalToConstant: 16).isActive = true
-
-        volumeSlider.minValue = 0
-        volumeSlider.maxValue = 1
-        volumeSlider.doubleValue = 0.5
-        volumeSlider.isContinuous = true
-        volumeSlider.controlSize = .small
-        volumeSlider.target = self
-        volumeSlider.action = #selector(volumeChanged)
-        volumeSlider.translatesAutoresizingMaskIntoConstraints = false
-
-        configureSymbolButton(settingsButton, symbol: "gearshape", action: #selector(settingsPressed))
-        settingsButton.toolTip = "Menu"
-
-        let transportStack = NSStackView(views: [shuffleButton, previousButton, playPauseButton, nextButton, repeatButton])
-        transportStack.orientation = .horizontal
-        transportStack.alignment = .centerY
-        transportStack.spacing = 18
-        transportStack.distribution = .gravityAreas
-        transportStack.translatesAutoresizingMaskIntoConstraints = false
-
-        let volumeStack = NSStackView(views: [speakerImage, volumeSlider, settingsButton])
-        volumeStack.orientation = .horizontal
-        volumeStack.alignment = .centerY
-        volumeStack.spacing = 7
-        volumeStack.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(artworkView)
-        addSubview(titleLabel)
+        artistLabel.frame = NSRect(x: 86, y: 86, width: 192, height: 17)
         addSubview(artistLabel)
+
+        // Heart centered at (310, 81) in 36×36 target
+        heartButton.frame = NSRect(x: 292, y: 63, width: 36, height: 36)
+        heartButton.cornerRadius = 8
+        heartButton.target = self
+        heartButton.action = #selector(heartPressed)
+        heartButton.toolTip = "Like song"
         addSubview(heartButton)
+
+        // Timeline (x 19..321, center y 131)
+        scrubber.frame = NSRect(x: 19, y: 122, width: 302, height: 18)
+        scrubber.onPreviewFraction = { [weak self] fraction in
+            guard let self, self.durationMs > 0 else { return }
+            let previewMs = UInt32(round(Double(self.durationMs) * fraction))
+            self.currentTimeLabel.stringValue = Self.formatTime(previewMs)
+        }
+        scrubber.onCommitFraction = { [weak self] fraction in
+            guard let self, self.durationMs > 0 else { return }
+            let targetMs = UInt32(max(0, min(Double(self.durationMs), round(Double(self.durationMs) * fraction))))
+            self.positionMs = targetMs
+            self.currentTimeLabel.stringValue = Self.formatTime(targetMs)
+            self.onSeek?(targetMs)
+        }
+        addSubview(scrubber)
+
+        // Elapsed & total times at y 152 (center)
+        currentTimeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        currentTimeLabel.textColor = PicoSpotTheme.secondaryText
+        currentTimeLabel.alignment = .left
+        currentTimeLabel.frame = NSRect(x: 19, y: 145, width: 52, height: 15)
         addSubview(currentTimeLabel)
-        addSubview(scrubSlider)
+
+        durationTimeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        durationTimeLabel.textColor = PicoSpotTheme.secondaryText
+        durationTimeLabel.alignment = .right
+        durationTimeLabel.frame = NSRect(x: 269, y: 145, width: 52, height: 15)
         addSubview(durationTimeLabel)
-        addSubview(transportStack)
-        addSubview(volumeStack)
 
-        NSLayoutConstraint.activate([
-            artworkView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            artworkView.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            artworkView.widthAnchor.constraint(equalToConstant: 46),
-            artworkView.heightAnchor.constraint(equalToConstant: 46),
+        // Transport centers at x 123, 170, 217, y 165 (30×32 targets)
+        previousButton.frame = NSRect(x: 108, y: 149, width: 30, height: 32)
+        previousButton.setSymbol("backward.fill", pointSize: 13, weight: .medium, accessibility: "Previous track")
+        previousButton.normalTint = PicoSpotTheme.secondaryControlInk
+        previousButton.target = self
+        previousButton.action = #selector(previousPressed)
+        previousButton.toolTip = "Previous"
+        addSubview(previousButton)
 
-            titleLabel.leadingAnchor.constraint(equalTo: artworkView.trailingAnchor, constant: 10),
-            titleLabel.trailingAnchor.constraint(equalTo: heartButton.leadingAnchor, constant: -6),
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 11),
+        playPauseButton.frame = NSRect(x: 155, y: 149, width: 30, height: 32)
+        playPauseButton.setSymbol("play.fill", pointSize: 16, weight: .semibold, accessibility: "Play")
+        playPauseButton.normalTint = PicoSpotTheme.primaryInk
+        playPauseButton.target = self
+        playPauseButton.action = #selector(playPausePressed)
+        playPauseButton.toolTip = "Play / Pause"
+        addSubview(playPauseButton)
 
-            artistLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            artistLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
-            artistLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
+        nextButton.frame = NSRect(x: 202, y: 149, width: 30, height: 32)
+        nextButton.setSymbol("forward.fill", pointSize: 13, weight: .medium, accessibility: "Next track")
+        nextButton.normalTint = PicoSpotTheme.secondaryControlInk
+        nextButton.target = self
+        nextButton.action = #selector(nextPressed)
+        nextButton.toolTip = "Next"
+        addSubview(nextButton)
 
-            heartButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            heartButton.centerYAnchor.constraint(equalTo: artworkView.centerYAnchor),
-            heartButton.widthAnchor.constraint(equalToConstant: 22),
-            heartButton.heightAnchor.constraint(equalToConstant: 22),
+        // Full-width hairline at y 196 (bottom edge of 197 pt header)
+        divider.frame = NSRect(x: 0, y: 196, width: 340, height: 1)
+        divider.autoresizingMask = [.width]
+        addSubview(divider)
 
-            currentTimeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            currentTimeLabel.topAnchor.constraint(equalTo: artworkView.bottomAnchor, constant: 9),
-            currentTimeLabel.widthAnchor.constraint(equalToConstant: 30),
-
-            scrubSlider.leadingAnchor.constraint(equalTo: currentTimeLabel.trailingAnchor, constant: 5),
-            scrubSlider.trailingAnchor.constraint(equalTo: durationTimeLabel.leadingAnchor, constant: -5),
-            scrubSlider.centerYAnchor.constraint(equalTo: currentTimeLabel.centerYAnchor),
-
-            durationTimeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            durationTimeLabel.centerYAnchor.constraint(equalTo: currentTimeLabel.centerYAnchor),
-            durationTimeLabel.widthAnchor.constraint(equalToConstant: 30),
-
-            transportStack.topAnchor.constraint(equalTo: currentTimeLabel.bottomAnchor, constant: 5),
-            transportStack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            transportStack.heightAnchor.constraint(equalToConstant: 24),
-
-            volumeStack.topAnchor.constraint(equalTo: transportStack.bottomAnchor, constant: 2),
-            volumeStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            volumeStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            volumeStack.heightAnchor.constraint(equalToConstant: 22),
-            volumeStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -6),
-        ])
+        setArtwork(nil)
+        setLiked(false)
+        setTrack(nil)
+        updateLayerColors()
     }
 
-    private func configureSymbolButton(_ button: NSButton, symbol: String, action: Selector) {
-        let configuration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(configuration)
-        button.isBordered = false
-        button.bezelStyle = .inline
-        button.imagePosition = .imageOnly
-        button.imageScaling = .scaleProportionallyDown
-        button.contentTintColor = .labelColor
-        button.target = self
-        button.action = action
-        button.translatesAutoresizingMaskIntoConstraints = false
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 22).isActive = true
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 22).isActive = true
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
     }
 
-    // MARK: Updates
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.coverContainer.layer?.backgroundColor = PicoSpotTheme.coverPlaceholderFill.cgColor
+            self.coverContainer.layer?.borderColor = PicoSpotTheme.coverInnerEdge.cgColor
+        }
+        needsDisplay = true
+    }
+
+    // MARK: State updates
 
     func setTrack(_ track: EngineTrack?) {
-        if let track {
-            titleLabel.stringValue = track.title.isEmpty ? "Not Playing" : track.title
+        if let track, !track.title.isEmpty {
+            hasTrack = true
+            titleLabel.stringValue = track.title
+            titleLabel.toolTip = track.title
+            titleLabel.setAccessibilityValue(track.title)
             artistLabel.stringValue = track.artist
-            if durationMs == 0 {
-                durationMs = track.durationMs
-                durationTimeLabel.stringValue = Self.formatTime(track.durationMs)
+            artistLabel.toolTip = track.artist
+            artistLabel.setAccessibilityValue(track.artist)
+            if durationMs == 0 && track.durationMs > 0 {
+                setDuration(track.durationMs)
+            } else if track.durationMs == 0 {
+                setDuration(0)
             }
         } else {
+            hasTrack = false
             titleLabel.stringValue = "Not Playing"
+            titleLabel.toolTip = nil
+            titleLabel.setAccessibilityValue("Not Playing")
             artistLabel.stringValue = ""
+            artistLabel.toolTip = nil
+            artistLabel.setAccessibilityValue("")
             durationMs = 0
             positionMs = 0
-            durationTimeLabel.stringValue = "0:00"
             currentTimeLabel.stringValue = "0:00"
-            scrubSlider.doubleValue = 0
+            durationTimeLabel.stringValue = "—"
+            scrubber.update(fraction: 0, hasKnownDuration: false)
             setArtwork(nil)
         }
+        updateControlsEnabled()
     }
 
     func setArtwork(_ image: NSImage?) {
         if let image {
+            artworkView.imageScaling = .scaleProportionallyUpOrDown
             artworkView.image = image
             artworkView.contentTintColor = nil
         } else {
-            artworkView.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: nil)
-            artworkView.contentTintColor = .tertiaryLabelColor
+            artworkView.imageScaling = .scaleNone
+            let config = NSImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+            artworkView.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "No artwork")?
+                .withSymbolConfiguration(config)
+            artworkView.contentTintColor = PicoSpotTheme.tertiaryText
         }
     }
 
     func setPlaybackState(_ state: PlaybackState) {
-        isPlaying = state == .playing
+        isPlaying = (state == .playing)
+        headerBars.isExpanded = isPlaying
         let symbol = isPlaying ? "pause.fill" : "play.fill"
-        let configuration = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
-        playPauseButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: isPlaying ? "Pause" : "Play")?
-            .withSymbolConfiguration(configuration)
+        playPauseButton.setSymbol(symbol, pointSize: 16, weight: .semibold, accessibility: isPlaying ? "Pause" : "Play")
+        playPauseButton.normalTint = PicoSpotTheme.primaryInk
+        updateControlsEnabled()
     }
 
     func setDuration(_ ms: UInt32) {
         durationMs = ms
-        durationTimeLabel.stringValue = Self.formatTime(ms)
         if ms > 0 {
-            scrubSlider.maxValue = Double(ms)
+            durationTimeLabel.stringValue = Self.formatTime(ms)
+            let fraction = Double(min(positionMs, ms)) / Double(ms)
+            scrubber.update(fraction: fraction, hasKnownDuration: true)
         } else {
-            scrubSlider.maxValue = 1
-            scrubSlider.doubleValue = 0
+            durationTimeLabel.stringValue = "—"
+            scrubber.update(fraction: 0, hasKnownDuration: false)
         }
     }
 
     func setPosition(_ ms: UInt32) {
-        positionMs = min(ms, durationMs > 0 ? durationMs : ms)
+        positionMs = durationMs > 0 ? min(ms, durationMs) : ms
         currentTimeLabel.stringValue = Self.formatTime(positionMs)
         if durationMs > 0 {
-            scrubSlider.doubleValue = Double(positionMs)
+            scrubber.update(fraction: Double(positionMs) / Double(durationMs), hasKnownDuration: true)
+        } else {
+            scrubber.update(fraction: 0, hasKnownDuration: false)
         }
-    }
-
-    func setVolume(_ volume: UInt16) {
-        volumeSlider.doubleValue = Double(volume) / Double(UInt16.max)
     }
 
     func setLiked(_ liked: Bool) {
         isLiked = liked
         let symbol = liked ? "heart.fill" : "heart"
-        heartButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Like")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
-        heartButton.contentTintColor = liked ? .systemPink : .secondaryLabelColor
+        heartButton.setSymbol(symbol, pointSize: 14, weight: .medium, accessibility: liked ? "Remove from Liked Songs" : "Like song")
+        heartButton.normalTint = liked ? PicoSpotTheme.primaryInk : PicoSpotTheme.secondaryText
+        heartButton.toolTip = liked ? "Remove from Liked Songs" : "Like song"
     }
 
-    func setShuffle(_ enabled: Bool) {
-        shuffleOn = enabled
-        shuffleButton.contentTintColor = enabled ? .controlAccentColor : .secondaryLabelColor
-    }
-
-    func setRepeat(_ mode: RepeatMode) {
-        repeatMode = mode
-        let symbol: String
-        switch mode {
-        case .off: symbol = "repeat"
-        case .context: symbol = "repeat"
-        case .track: symbol = "repeat.1"
-        }
-        repeatButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Repeat")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .medium))
-        repeatButton.contentTintColor = mode == .off ? .secondaryLabelColor : .controlAccentColor
+    private func updateControlsEnabled() {
+        heartButton.isEnabled = hasTrack
+        previousButton.isEnabled = hasTrack
+        playPauseButton.isEnabled = hasTrack
+        nextButton.isEnabled = hasTrack
     }
 
     static func formatTime(_ milliseconds: UInt32) -> String {
@@ -297,26 +291,89 @@ final class NowPlayingView: NSView {
         return String(format: "%d:%02d", minutes, seconds)
     }
 
+    // MARK: Testing accessors
+
+    var debugTitle: String { titleLabel.stringValue }
+    var debugArtist: String { artistLabel.stringValue }
+    var debugDurationText: String { durationTimeLabel.stringValue }
+    var debugCurrentTimeText: String { currentTimeLabel.stringValue }
+    var debugHighlightedTickIndex: Int? { scrubber.highlightedTickIndex }
+    var debugScrubberEnabled: Bool { scrubber.hasKnownDuration }
+
     // MARK: Actions
 
     @objc private func playPausePressed() { onPlayPause?() }
     @objc private func previousPressed() { onPrevious?() }
     @objc private func nextPressed() { onNext?() }
-    @objc private func shufflePressed() { onToggleShuffle?() }
-    @objc private func repeatPressed() { onCycleRepeat?() }
     @objc private func heartPressed() { onToggleLike?() }
-    @objc private func settingsPressed() { onSettings?() }
+}
 
-    @objc private func scrubChanged() {
-        guard durationMs > 0 else { return }
-        let target = UInt32(max(0, min(Double(durationMs), scrubSlider.doubleValue)))
-        positionMs = target
-        currentTimeLabel.stringValue = Self.formatTime(target)
-        onSeek?(target)
+/// Clickable "Actions  ⌘ K" header trigger with subtle hover feedback.
+@MainActor
+private final class ActionsHeaderButton: NSView {
+    var onClick: (() -> Void)?
+
+    private let label = NSTextField(labelWithString: "Actions")
+    private let cmdCap = KeycapView(text: "⌘")
+    private let kCap = KeycapView(text: "K")
+    private var trackingAreaRef: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 6
+
+        label.font = .systemFont(ofSize: 12, weight: .regular)
+        label.textColor = PicoSpotTheme.secondaryText
+        label.alignment = .right
+        label.frame = NSRect(x: 6, y: 8.5, width: 51, height: 15)
+        addSubview(label)
+
+        cmdCap.frame = NSRect(x: 65, y: 7.5, width: 17, height: 17)
+        kCap.frame = NSRect(x: 85, y: 7.5, width: 17, height: 17)
+        addSubview(cmdCap)
+        addSubview(kCap)
+
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Actions")
     }
 
-    @objc private func volumeChanged() {
-        let value = UInt16(max(0, min(Double(UInt16.max), volumeSlider.doubleValue * Double(UInt16.max))))
-        onVolumeChange?(value)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = PicoSpotTheme.hoverFill.cgColor
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.layer?.backgroundColor = PicoSpotTheme.selectionFill.cgColor
+        }
+        onClick?()
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
 }

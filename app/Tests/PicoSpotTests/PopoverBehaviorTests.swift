@@ -40,7 +40,10 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Suite(.serialized) @MainActor struct PopoverBehaviorTests {
-    private func makeController(onRequestClose: @escaping () -> Void = {}) -> (PopoverViewController, URLSession) {
+    private func makeController(
+        onToggleLike: @escaping () -> Void = {},
+        onRequestClose: @escaping () -> Void = {}
+    ) -> (PopoverViewController, URLSession) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.protocolClasses = [PopoverMockURLProtocol.self]
         cfg.urlCache = nil
@@ -62,7 +65,7 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
             onSetVolume: { _ in },
             onToggleShuffle: {},
             onCycleRepeat: {},
-            onToggleLike: {},
+            onToggleLike: onToggleLike,
             onSettings: {},
             onRequestClose: onRequestClose
         )
@@ -72,16 +75,20 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         return (vc, session)
     }
 
-    private func makeKeyEvent(keyCode: UInt16) throws -> NSEvent {
+    private func makeKeyEvent(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags = [],
+        characters: String = ""
+    ) throws -> NSEvent {
         try #require(NSEvent.keyEvent(
             with: .keyDown,
             location: .zero,
-            modifierFlags: [],
+            modifierFlags: modifiers,
             timestamp: 0,
             windowNumber: 0,
             context: nil,
-            characters: "",
-            charactersIgnoringModifiers: "",
+            characters: characters,
+            charactersIgnoringModifiers: characters,
             isARepeat: false,
             keyCode: keyCode
         ))
@@ -99,7 +106,30 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(vc.debugCurrentPositionMs == 42_500)
     }
 
-    @Test func clearingSearchUpdatesStatusLabel() {
+    @Test func unknownDurationShowsEmDashAndKnownDurationMapsTo71Ticks() {
+        let (vc, session) = makeController()
+        defer { session.invalidateAndCancel() }
+
+        vc.setNowPlayingTrack(EngineTrack(
+            uri: "spotify:track:unknown",
+            title: "Live Stream",
+            artist: "Radio",
+            album: "",
+            artworkURL: "",
+            durationMs: 0
+        ))
+        #expect(vc.debugNowPlayingDurationText == "—")
+        #expect(!vc.debugScrubberEnabled)
+        #expect(vc.debugHighlightedTickIndex == nil)
+
+        vc.setPlaybackState(.playing, positionMs: 102_000, durationMs: 307_000)
+        #expect(vc.debugNowPlayingDurationText == "5:07")
+        #expect(vc.debugScrubberEnabled)
+        // floor((102000 / 307000) * 70) == 23
+        #expect(vc.debugHighlightedTickIndex == 23)
+    }
+
+    @Test func clearingSearchRestoresPreviousLibraryLocation() {
         let (vc, session) = makeController()
         defer {
             session.invalidateAndCancel()
@@ -108,17 +138,89 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
 
         PopoverMockURLProtocol.reset { request in
             let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-            return (resp, Data("{\"tracks\":{\"items\":[]}}".utf8))
+            return (resp, Data("{\"items\":[],\"next\":null}".utf8))
         }
 
+        #expect(vc.debugLibraryDestination == .playlists)
         vc.debugSetSearchText("daft")
+        #expect(vc.debugIsSearching)
         #expect(vc.debugStatusText == "Searching…")
         #expect(!vc.debugIsStatusHidden)
 
-        // Backspacing search field to empty must immediately restore the prompt.
+        // Clearing search exits search mode and restores the previous library destination.
         vc.debugSetSearchText("")
-        #expect(vc.debugStatusText == "Type to search tracks, albums, or artists")
-        #expect(!vc.debugIsStatusHidden)
+        #expect(!vc.debugIsSearching)
+        #expect(vc.debugLibraryDestination == .playlists)
+    }
+
+    @Test func commandKActionsAndProgressiveEscapeUnwinding() throws {
+        var closeRequested = false
+        var likeToggled = false
+        let (vc, session) = makeController(
+            onToggleLike: { likeToggled = true },
+            onRequestClose: { closeRequested = true }
+        )
+        defer {
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        PopoverMockURLProtocol.reset { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data("{\"items\":[],\"next\":null}".utf8))
+        }
+
+        vc.setNowPlayingTrack(EngineTrack(
+            uri: "spotify:track:nights",
+            title: "Nights",
+            artist: "Frank Ocean",
+            album: "Blonde",
+            artworkURL: "",
+            durationMs: 307_000
+        ))
+
+        let playlist = SpotifyPlaylist(
+            id: "pl-1",
+            name: "Night Drive",
+            uri: "spotify:playlist:pl-1",
+            images: nil,
+            tracks: SpotifyPlaylistTracksRef(total: 0)
+        )
+        vc.debugEnterPlaylist(playlist)
+        vc.debugSetSearchText("frank")
+
+        // ⌘K opens Actions overlay.
+        let cmdK = try makeKeyEvent(keyCode: 40, modifiers: [.command], characters: "k")
+        _ = vc.debugHandleKeyDown(cmdK)
+        #expect(vc.debugIsActionsOpen)
+
+        // Return inside Actions activates first command (Like song on playing track).
+        let returnKey = try makeKeyEvent(keyCode: 36)
+        _ = vc.debugHandleKeyDown(returnKey)
+        #expect(likeToggled)
+
+        // 1st Esc: dismisses Actions only.
+        let esc = try makeKeyEvent(keyCode: 53)
+        _ = vc.debugHandleKeyDown(esc)
+        #expect(!vc.debugIsActionsOpen)
+        #expect(vc.debugIsSearching)
+        #expect(vc.debugIsInPlaylistDetail)
+        #expect(!closeRequested)
+
+        // 2nd Esc: clears search only.
+        _ = vc.debugHandleKeyDown(esc)
+        #expect(!vc.debugIsSearching)
+        #expect(vc.debugIsInPlaylistDetail)
+        #expect(!closeRequested)
+
+        // 3rd Esc: exits playlist detail only.
+        _ = vc.debugHandleKeyDown(esc)
+        #expect(!vc.debugIsInPlaylistDetail)
+        #expect(!closeRequested)
+
+        // 4th Esc: requests popover close.
+        _ = vc.debugHandleKeyDown(esc)
+        #expect(closeRequested)
     }
 
     @Test func playlistDrillDownShowsLoadingAndEmptyStatusAndExitsOnEscapeOrLeftArrow() async throws {

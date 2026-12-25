@@ -1,144 +1,169 @@
 import AppKit
 
-/// First-run BYO Spotify Client ID + Spotify Soloist API Key onboarding view.
+/// First-run BYO Spotify Client ID + Spotify Soloist API Key onboarding view
+/// aligned to the 340 × 480 pt, 19 pt inset geometry in DESIGN.md.
 @MainActor
 final class OnboardingViewController: NSViewController {
     var onSignIn: ((String, String) -> Void)?
 
+    private let headerBars = PlaybackBarsView()
+    private let wordmarkLabel = NSTextField(labelWithString: "picospot")
+
     private let titleLabel = NSTextField(labelWithString: "Connect PicoSpot")
-    private let instructionsLabel = NSTextField(wrappingLabelWithString: "")
+    private let subtitleLabel = NSTextField(wrappingLabelWithString: "Requires Spotify Premium and a Spotify Developer app.")
     private let dashboardButton = NSButton(title: "Open Spotify Dashboard", target: nil, action: nil)
+
+    private let redirectHeading = NSTextField(labelWithString: "Redirect URI")
+    private let redirectBox = NSView()
     private let redirectLabel = NSTextField(labelWithString: OAuthPKCEClient.redirectURI)
-    private let copyButton = NSButton(title: "Copy Redirect URI", target: nil, action: nil)
+    private let copyButton = NSButton(title: "Copy", target: nil, action: nil)
+
+    private let clientIDHeading = NSTextField(labelWithString: "Client ID")
     private let clientIDField = NSTextField()
+
+    private let soloistKeyHeading = NSTextField(labelWithString: "Soloist API Key")
     private let soloistKeyField = NSSecureTextField()
+    private let soloistHintLabel = NSTextField(labelWithString: "Enables native lossless audio playback.")
+
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let signInButton = NSButton(title: "Sign in with Spotify", target: nil, action: nil)
-    private let errorLabel = NSTextField(wrappingLabelWithString: "")
+
+    private var isBusy = false
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 480))
+        let root = FlippedView(frame: NSRect(x: 0, y: 0, width: 340, height: 480))
         root.wantsLayer = true
         self.view = root
 
-        titleLabel.font = .systemFont(ofSize: 20, weight: .semibold)
-        titleLabel.alignment = .center
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        // Top wordmark header (center y 23)
+        headerBars.barColor = PicoSpotTheme.primaryInk
+        headerBars.isExpanded = false
+        headerBars.frame = NSRect(x: 19, y: 16, width: 14, height: 14)
+        root.addSubview(headerBars)
 
-        instructionsLabel.stringValue = """
-        1. In Spotify Developer Dashboard, add the Redirect URI below and copy your Client ID.
-        2. Generate a Spotify Soloist API Key for native lossless audio playback.
-        """
-        instructionsLabel.font = .systemFont(ofSize: 12)
-        instructionsLabel.textColor = .secondaryLabelColor
-        instructionsLabel.alignment = .left
-        instructionsLabel.translatesAutoresizingMaskIntoConstraints = false
+        wordmarkLabel.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        wordmarkLabel.textColor = PicoSpotTheme.primaryInk
+        wordmarkLabel.setAccessibilityLabel("PicoSpot")
+        wordmarkLabel.frame = NSRect(x: 40, y: 15, width: 120, height: 17)
+        root.addSubview(wordmarkLabel)
+
+        // y 56..124: Connect PicoSpot + explanation + Open Spotify Dashboard
+        titleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+        titleLabel.textColor = PicoSpotTheme.primaryInk
+        titleLabel.frame = NSRect(x: 19, y: 56, width: 302, height: 24)
+        root.addSubview(titleLabel)
+
+        subtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        subtitleLabel.textColor = PicoSpotTheme.secondaryText
+        subtitleLabel.frame = NSRect(x: 19, y: 82, width: 302, height: 18)
+        root.addSubview(subtitleLabel)
 
         dashboardButton.bezelStyle = .rounded
         dashboardButton.controlSize = .small
         dashboardButton.target = self
         dashboardButton.action = #selector(openDashboard)
-        dashboardButton.translatesAutoresizingMaskIntoConstraints = false
+        dashboardButton.frame = NSRect(x: 19, y: 103, width: 158, height: 22)
+        root.addSubview(dashboardButton)
+
+        // y 136..192: Redirect URI + copy
+        redirectHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
+        redirectHeading.textColor = PicoSpotTheme.secondaryText
+        redirectHeading.frame = NSRect(x: 19, y: 136, width: 302, height: 15)
+        root.addSubview(redirectHeading)
+
+        redirectBox.wantsLayer = true
+        redirectBox.layer?.cornerRadius = 6
+        redirectBox.layer?.borderWidth = 0.7
+        redirectBox.frame = NSRect(x: 19, y: 155, width: 302, height: 32)
+        root.addSubview(redirectBox)
 
         redirectLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        redirectLabel.textColor = .labelColor
+        redirectLabel.textColor = PicoSpotTheme.primaryInk
         redirectLabel.isSelectable = true
-        redirectLabel.alignment = .center
-        redirectLabel.translatesAutoresizingMaskIntoConstraints = false
+        redirectLabel.frame = NSRect(x: 10, y: 8, width: 222, height: 16)
+        redirectBox.addSubview(redirectLabel)
 
         copyButton.bezelStyle = .rounded
         copyButton.controlSize = .small
         copyButton.target = self
         copyButton.action = #selector(copyRedirectURI)
-        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        copyButton.frame = NSRect(x: 236, y: 6, width: 58, height: 20)
+        redirectBox.addSubview(copyButton)
 
-        clientIDField.placeholderString = "Spotify Client ID (for playlists & search)"
-        clientIDField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        clientIDField.translatesAutoresizingMaskIntoConstraints = false
-        clientIDField.target = self
-        clientIDField.action = #selector(submit)
+        // y 204..332: Client ID & Soloist API Key
+        clientIDHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
+        clientIDHeading.textColor = PicoSpotTheme.secondaryText
+        clientIDHeading.frame = NSRect(x: 19, y: 204, width: 302, height: 15)
+        root.addSubview(clientIDHeading)
 
-        soloistKeyField.placeholderString = "Soloist API Key (for audio playback)"
-        soloistKeyField.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        soloistKeyField.translatesAutoresizingMaskIntoConstraints = false
-        soloistKeyField.target = self
-        soloistKeyField.action = #selector(submit)
+        configureField(clientIDField, placeholder: "Paste Spotify Developer Client ID", y: 223)
+        root.addSubview(clientIDField)
 
+        soloistKeyHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
+        soloistKeyHeading.textColor = PicoSpotTheme.secondaryText
+        soloistKeyHeading.frame = NSRect(x: 19, y: 267, width: 302, height: 15)
+        root.addSubview(soloistKeyHeading)
+
+        configureField(soloistKeyField, placeholder: "Optional — add now or later", y: 286)
+        root.addSubview(soloistKeyField)
+
+        soloistHintLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        soloistHintLabel.textColor = PicoSpotTheme.tertiaryText
+        soloistHintLabel.frame = NSRect(x: 19, y: 321, width: 302, height: 15)
+        root.addSubview(soloistHintLabel)
+
+        // y 344..398: Reserved 2 lines for validation or connection status
+        statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+        statusLabel.textColor = .systemRed
+        statusLabel.alignment = .left
+        statusLabel.maximumNumberOfLines = 2
+        statusLabel.isHidden = true
+        statusLabel.frame = NSRect(x: 19, y: 348, width: 302, height: 42)
+        root.addSubview(statusLabel)
+
+        // y 412..450: Primary Sign in with Spotify button
         signInButton.bezelStyle = .rounded
+        signInButton.controlSize = .large
         signInButton.keyEquivalent = "\r"
         signInButton.target = self
         signInButton.action = #selector(submit)
-        signInButton.translatesAutoresizingMaskIntoConstraints = false
+        signInButton.frame = NSRect(x: 19, y: 414, width: 302, height: 34)
+        root.addSubview(signInButton)
 
-        errorLabel.font = .systemFont(ofSize: 11)
-        errorLabel.textColor = .systemRed
-        errorLabel.alignment = .center
-        errorLabel.isHidden = true
-        errorLabel.translatesAutoresizingMaskIntoConstraints = false
+        updateAppearanceColors()
+    }
 
-        for subview in [
-            titleLabel,
-            instructionsLabel,
-            dashboardButton,
-            redirectLabel,
-            copyButton,
-            clientIDField,
-            soloistKeyField,
-            signInButton,
-            errorLabel,
-        ] {
-            root.addSubview(subview)
+    private func configureField(_ field: NSTextField, placeholder: String, y: CGFloat) {
+        field.placeholderString = placeholder
+        field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        field.controlSize = .regular
+        field.bezelStyle = .roundedBezel
+        field.target = self
+        field.action = #selector(submit)
+        field.frame = NSRect(x: 19, y: y, width: 302, height: 30)
+    }
+
+    private func updateAppearanceColors() {
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            self.redirectBox.layer?.backgroundColor = PicoSpotTheme.fieldFill.cgColor
+            self.redirectBox.layer?.borderColor = PicoSpotTheme.subtleBorder.cgColor
         }
-
-        NSLayoutConstraint.activate([
-            titleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 24),
-            titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            titleLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-
-            instructionsLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 10),
-            instructionsLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            instructionsLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-
-            dashboardButton.topAnchor.constraint(equalTo: instructionsLabel.bottomAnchor, constant: 10),
-            dashboardButton.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-
-            redirectLabel.topAnchor.constraint(equalTo: dashboardButton.bottomAnchor, constant: 12),
-            redirectLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            redirectLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-
-            copyButton.topAnchor.constraint(equalTo: redirectLabel.bottomAnchor, constant: 6),
-            copyButton.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-
-            clientIDField.topAnchor.constraint(equalTo: copyButton.bottomAnchor, constant: 14),
-            clientIDField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            clientIDField.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-
-            soloistKeyField.topAnchor.constraint(equalTo: clientIDField.bottomAnchor, constant: 8),
-            soloistKeyField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            soloistKeyField.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-
-            signInButton.topAnchor.constraint(equalTo: soloistKeyField.bottomAnchor, constant: 14),
-            signInButton.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            signInButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 190),
-
-            errorLabel.topAnchor.constraint(equalTo: signInButton.bottomAnchor, constant: 12),
-            errorLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            errorLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-        ])
     }
 
     func setBusy(_ busy: Bool, message: String? = nil) {
-        signInButton.isEnabled = true
+        isBusy = busy
+        signInButton.isEnabled = !busy
         clientIDField.isEnabled = !busy
         soloistKeyField.isEnabled = !busy
-        signInButton.title = busy ? "Waiting… (Click to Retry)" : "Sign in with Spotify"
+        signInButton.title = busy ? "Authorizing…" : "Sign in with Spotify"
         if let message {
             showError(message)
         }
     }
 
     func showError(_ message: String) {
-        errorLabel.isHidden = message.isEmpty
-        errorLabel.stringValue = message
+        statusLabel.isHidden = message.isEmpty
+        statusLabel.stringValue = message
     }
 
     func focusClientID() {
@@ -166,17 +191,18 @@ final class OnboardingViewController: NSViewController {
     @objc private func copyRedirectURI() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(OAuthPKCEClient.redirectURI, forType: .string)
-        copyButton.title = "Copied!"
+        copyButton.title = "Copied"
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
-            self?.copyButton.title = "Copy Redirect URI"
+            self?.copyButton.title = "Copy"
         }
     }
 
     @objc private func submit() {
+        guard !isBusy else { return }
         let enteredClientID = clientIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !enteredClientID.isEmpty else {
-            showError("Please paste your Spotify Developer Client ID first.")
+            showError("Enter your Spotify Developer Client ID to continue.")
             focusClientID()
             return
         }
@@ -184,4 +210,8 @@ final class OnboardingViewController: NSViewController {
         showError("")
         onSignIn?(enteredClientID, enteredKey)
     }
+}
+
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
