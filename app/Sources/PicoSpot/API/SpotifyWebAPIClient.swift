@@ -17,7 +17,7 @@ enum SpotifyAPIError: LocalizedError, Equatable {
             return "Spotify authorization expired. Please sign in again."
         case .httpError(let status, let body):
             if status == 403 {
-                return "Spotify said this action is not allowed for this account (Premium is required for playback). \(body)"
+                return "Spotify rejected this request (HTTP 403). Playback requires Spotify Premium, or this action is not permitted. \(body)"
             }
             return "Spotify request failed (HTTP \(status)): \(body)"
         case .rateLimited:
@@ -127,15 +127,21 @@ final class SpotifyWebAPIClient: Sendable {
         return components?.url
     }
 
+    private static func trackURI(from trackID: String) -> String {
+        trackID.hasPrefix("spotify:") ? trackID : "spotify:track:\(trackID)"
+    }
+
     static func containsURL(trackID: String, baseURL: URL = baseURL) -> URL? {
-        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/tracks/contains"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "ids", value: trackID)]
+        // 2026 Spotify Web API migrated `/me/tracks/contains?ids=` -> `/me/library/contains?uris=`.
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/library/contains"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "uris", value: trackURI(from: trackID))]
         return components?.url
     }
 
     static func tracksMutationURL(trackID: String, baseURL: URL = baseURL) -> URL? {
-        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/tracks"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "ids", value: trackID)]
+        // 2026 Spotify Web API migrated `PUT/DELETE /me/tracks?ids=` -> `PUT/DELETE /me/library?uris=`.
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/library"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "uris", value: trackURI(from: trackID))]
         return components?.url
     }
 
@@ -164,15 +170,15 @@ final class SpotifyWebAPIClient: Sendable {
     }
 
     func playlistTracks(playlistID: String, offset: Int = 0) async throws -> Paging<SpotifyPlaylistTrackItem> {
-        guard let url = Self.playlistTracksURL(playlistID: playlistID, offset: offset, baseURL: baseURL) else {
+        // 2026 Spotify Web API uses `/playlists/{id}/items` (`/tracks` returns 403).
+        guard let itemsURL = Self.playlistItemsURL(playlistID: playlistID, offset: offset, baseURL: baseURL) else {
             throw SpotifyAPIError.invalidURL
         }
         do {
-            let data = try await execute(makeRequest(url: url, method: "GET"))
+            let data = try await execute(makeRequest(url: itemsURL, method: "GET"))
             return try Self.decode(Paging<SpotifyPlaylistTrackItem>.self, from: data)
-        } catch let SpotifyAPIError.httpError(status, _) where status == 403 || status == 404 {
-            // 2026 Spotify Web API migrated `/playlists/{id}/tracks` -> `/playlists/{id}/items`.
-            guard let fallbackURL = Self.playlistItemsURL(playlistID: playlistID, offset: offset, baseURL: baseURL) else {
+        } catch let SpotifyAPIError.httpError(status, _) where status == 404 {
+            guard let fallbackURL = Self.playlistTracksURL(playlistID: playlistID, offset: offset, baseURL: baseURL) else {
                 throw SpotifyAPIError.invalidURL
             }
             let data = try await execute(makeRequest(url: fallbackURL, method: "GET"))

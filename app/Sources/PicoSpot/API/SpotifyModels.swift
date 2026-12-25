@@ -125,6 +125,46 @@ struct SpotifyPlaylist: Codable, Sendable, Equatable {
     let images: [SpotifyImage]?
     let tracks: SpotifyPlaylistTracksRef?
 
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case uri
+        case images
+        case tracks
+        case items
+    }
+
+    init(id: String, name: String, uri: String?, images: [SpotifyImage]?, tracks: SpotifyPlaylistTracksRef?) {
+        self.id = id
+        self.name = name
+        self.uri = uri
+        self.images = images
+        self.tracks = tracks
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.uri = try container.decodeIfPresent(String.self, forKey: .uri)
+        self.images = try container.decodeIfPresent([SpotifyImage].self, forKey: .images)
+        // 2026 Spotify Web API renamed `tracks` -> `items` on playlist objects.
+        if let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {
+            self.tracks = items
+        } else {
+            self.tracks = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .tracks)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encodeIfPresent(uri, forKey: .uri)
+        try container.encodeIfPresent(images, forKey: .images)
+        try container.encodeIfPresent(tracks, forKey: .tracks)
+    }
+
     var displayImageURL: URL? {
         SpotifyArtist.smallestAdequateImageURL(from: images, preferredWidth: 64)
     }

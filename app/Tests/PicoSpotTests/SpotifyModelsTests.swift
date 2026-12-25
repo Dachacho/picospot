@@ -97,7 +97,8 @@ import Testing
             },
             {
               "id": "p2",
-              "name": "No URI"
+              "name": "2026 Items Playlist",
+              "items": {"total": 278}
             }
           ],
           "next": "https://api.spotify.com/v1/me/playlists?offset=50",
@@ -120,7 +121,7 @@ import Testing
         let second = page.itemList[1]
         #expect(second.spotifyURI == "spotify:playlist:p2")
         #expect(second.images == nil)
-        #expect(second.tracks == nil)
+        #expect(second.tracks?.total == 278)
     }
 
     @Test func emptyPagingDecodesToEmptyList() throws {
@@ -325,13 +326,13 @@ import Testing
     @Test func libraryAndPlaybackURLBuilders() throws {
         let containsURL = try #require(SpotifyWebAPIClient.containsURL(trackID: "abc"))
         let containsComponents = try #require(URLComponents(url: containsURL, resolvingAgainstBaseURL: false))
-        #expect(containsComponents.path == "/v1/me/tracks/contains")
-        #expect(containsComponents.queryItems?.first(where: { $0.name == "ids" })?.value == "abc")
+        #expect(containsComponents.path == "/v1/me/library/contains")
+        #expect(containsComponents.queryItems?.first(where: { $0.name == "uris" })?.value == "spotify:track:abc")
 
         let mutationURL = try #require(SpotifyWebAPIClient.tracksMutationURL(trackID: "xyz"))
         let mutationComponents = try #require(URLComponents(url: mutationURL, resolvingAgainstBaseURL: false))
-        #expect(mutationComponents.path == "/v1/me/tracks")
-        #expect(mutationComponents.queryItems?.first(where: { $0.name == "ids" })?.value == "xyz")
+        #expect(mutationComponents.path == "/v1/me/library")
+        #expect(mutationComponents.queryItems?.first(where: { $0.name == "uris" })?.value == "spotify:track:xyz")
 
         let playURL = try #require(SpotifyWebAPIClient.playURL(deviceID: "device-42"))
         let playComponents = try #require(URLComponents(url: playURL, resolvingAgainstBaseURL: false))
