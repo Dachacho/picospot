@@ -16,6 +16,13 @@ Pure **AppKit (Swift 6)** macOS menu bar Spotify client + headless **Spotify Sol
 - **Soloist WS:** Handle `options_changed` for shuffle/repeat sync; `playback_changed` omits `position` (preserve current position — never reset to `0`).
 - **Process lifecycle:** Fall back to `<dataDir>/.device_id` if `device_id=` wasn't parsed from logs; clean up stale `soloist.pid` (verified via `proc_pidpath`) before starting; handle `SIGTERM` via `NSApp.terminate(nil)`.
 
+## Testing Strategy (Right Layer Per Change)
+Every bug fix or feature must ship with an automated regression test at the cheapest layer that catches it:
+- **Unit tests (`app/Tests/`):** Pure logic, parsers, URL builders, model decoding, `ArtworkCache` LRU/purge, and `PopoverViewController` UI state (status labels, keyboard nav, nil-position handling).
+- **Integration tests (`app/Tests/*IntegrationTests.swift`):** Real OS/process/network/disk boundaries (`EngineBridge` + fake `soloist` WS process + stale `soloist.pid` cleanup + `.device_id` fallback, `AuthManager` + `0600` `KeychainStore` + `SpotifyWebAPIClient`).
+- **Mutation tests (`./scripts/mutate.sh`):** Guard high-risk invariants (2026 API compliance, auth/retry guards, WS protocol, orphan cleanup, nil-position preservation). Keep mutation score at **100%**.
+- **Live E2E (`./scripts/e2e.sh`):** Opt-in contract verification against a real Spotify Premium account & running `soloist` (do not put pure UI edge cases here).
+
 ## Commands
 ```bash
 (cd app && swift test)          # Unit + integration tests (real process/WS & 0600 store)
