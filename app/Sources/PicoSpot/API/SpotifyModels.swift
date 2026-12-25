@@ -149,7 +149,14 @@ struct Paging<T: Codable & Sendable>: Codable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.items = try container.decodeIfPresent([T].self, forKey: .items)
+        // Spotify occasionally returns `null` entries inside `items` (e.g.
+        // unavailable playlists or tracks). Decode as `[T?]` and compact so
+        // one null entry never breaks the whole page.
+        if let rawItems = try container.decodeIfPresent([T?].self, forKey: .items) {
+            self.items = rawItems.compactMap { $0 }
+        } else {
+            self.items = nil
+        }
         self.next = try container.decodeIfPresent(String.self, forKey: .next)
         self.total = try container.decodeIfPresent(Int.self, forKey: .total)
     }
@@ -174,6 +181,29 @@ struct SpotifySearchResponse: Codable, Sendable {
 
 struct SpotifyPlaylistTrackItem: Codable, Sendable {
     let track: SpotifyTrack?
+
+    enum CodingKeys: String, CodingKey {
+        case track
+        case item
+    }
+
+    init(track: SpotifyTrack?) {
+        self.track = track
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let t = try container.decodeIfPresent(SpotifyTrack.self, forKey: .track) {
+            self.track = t
+        } else {
+            self.track = try container.decodeIfPresent(SpotifyTrack.self, forKey: .item)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(track, forKey: .track)
+    }
 }
 
 struct SpotifySavedTrack: Codable, Sendable {

@@ -55,7 +55,8 @@ final class PopoverViewController: NSViewController {
                                                target: nil,
                                                action: nil)
     private let errorLabel = NSTextField(wrappingLabelWithString: "")
-    private var errorHeightConstraint: NSLayoutConstraint?
+    private var errorCollapsedConstraint: NSLayoutConstraint?
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let scrollView = NSScrollView()
     private let tableView = NSTableView()
     private let nowPlaying = NowPlayingView()
@@ -147,12 +148,19 @@ final class PopoverViewController: NSViewController {
         errorLabel.alignment = .center
         errorLabel.isHidden = true
         errorLabel.translatesAutoresizingMaskIntoConstraints = false
-        let heightConstraint = errorLabel.heightAnchor.constraint(equalToConstant: 0)
-        errorHeightConstraint = heightConstraint
+        let collapsedConstraint = errorLabel.heightAnchor.constraint(equalToConstant: 0)
+        errorCollapsedConstraint = collapsedConstraint
+
+        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
+        statusLabel.isHidden = true
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("MainColumn"))
         column.resizingMask = .autoresizingMask
         tableView.addTableColumn(column)
+        tableView.autoresizingMask = [.width]
         tableView.headerView = nil
         tableView.backgroundColor = .clear
         tableView.rowSizeStyle = .custom
@@ -177,7 +185,7 @@ final class PopoverViewController: NSViewController {
         nowPlaying.translatesAutoresizingMaskIntoConstraints = false
         wireNowPlaying()
 
-        for subview in [searchField, segmented, errorLabel, scrollView, nowPlaying] {
+        for subview in [searchField, segmented, errorLabel, scrollView, statusLabel, nowPlaying] {
             mainContainer.addSubview(subview)
         }
 
@@ -200,12 +208,16 @@ final class PopoverViewController: NSViewController {
             errorLabel.topAnchor.constraint(equalTo: segmented.bottomAnchor, constant: 4),
             errorLabel.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor, constant: 12),
             errorLabel.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor, constant: -12),
-            heightConstraint,
+            collapsedConstraint,
 
             scrollView.topAnchor.constraint(equalTo: errorLabel.bottomAnchor, constant: 4),
             scrollView.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: nowPlaying.topAnchor, constant: -4),
+
+            statusLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+            statusLabel.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor, constant: 20),
+            statusLabel.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor, constant: -20),
 
             nowPlaying.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
             nowPlaying.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
@@ -293,10 +305,48 @@ final class PopoverViewController: NSViewController {
     func showError(_ message: String) {
         errorLabel.stringValue = message
         errorLabel.isHidden = message.isEmpty
-        errorHeightConstraint?.constant = message.isEmpty ? 0 : 28
+        errorCollapsedConstraint?.isActive = message.isEmpty
         if isViewLoaded {
             view.layoutSubtreeIfNeeded()
         }
+    }
+
+    private func updateStatusLabel() {
+        let text: String
+        if !rows.isEmpty {
+            text = ""
+        } else {
+            switch currentTab {
+            case .playlists:
+                if let detail = playlistDetail {
+                    text = detail.loading ? "Loading tracks…" : "No tracks in this playlist"
+                } else if playlistsLoading {
+                    text = "Loading playlists…"
+                } else if playlistsLoaded {
+                    text = "No playlists found"
+                } else {
+                    text = ""
+                }
+            case .liked:
+                if likedLoading {
+                    text = "Loading liked songs…"
+                } else if likedLoaded {
+                    text = "No liked songs found"
+                } else {
+                    text = ""
+                }
+            case .search:
+                if searchTask != nil {
+                    text = "Searching…"
+                } else if currentSearchQuery.isEmpty {
+                    text = "Type to search tracks, albums, or artists"
+                } else {
+                    text = "No results for \"\(currentSearchQuery)\""
+                }
+            }
+        }
+        statusLabel.stringValue = text
+        statusLabel.isHidden = text.isEmpty
     }
 
     func focusSearch() {
@@ -338,9 +388,11 @@ final class PopoverViewController: NSViewController {
         playlistsLoading = false
         likedLoading = false
         playlistDetail = nil
-        errorHeightConstraint?.constant = 0
+        errorCollapsedConstraint?.isActive = true
         errorLabel.isHidden = true
         errorLabel.stringValue = ""
+        statusLabel.isHidden = true
+        statusLabel.stringValue = ""
         if currentTab == .search {
             currentTab = .playlists
             segmented.selectedSegment = Tab.playlists.rawValue
@@ -498,6 +550,7 @@ final class PopoverViewController: NSViewController {
                 loadLikedSongs(reset: true)
             }
         }
+        updateStatusLabel()
     }
 
     private func loadPlaylists(reset: Bool) {
@@ -512,6 +565,7 @@ final class PopoverViewController: NSViewController {
             playlistsLoaded = false
         }
         playlistsLoading = true
+        updateStatusLabel()
         let epoch = dataEpoch
         let taskID = UUID()
         let task = Task { [weak self] in
@@ -530,14 +584,17 @@ final class PopoverViewController: NSViewController {
                 self.playlistsLoaded = true
                 self.playlistsLoading = false
                 if self.currentTab == .playlists, self.playlistDetail == nil {
+                    self.showError("")
                     let previous = self.tableView.selectedRow
                     self.rows = self.playlists.map { .playlist($0) }
                     self.tableView.reloadData()
                     self.restoreSelectionOrFirst(previous)
                 }
+                self.updateStatusLabel()
             } catch is CancellationError {
                 guard self.dataEpoch == epoch else { return }
                 self.playlistsLoading = false
+                self.updateStatusLabel()
             } catch {
                 guard self.dataEpoch == epoch else { return }
                 self.playlistsLoading = false
@@ -545,6 +602,7 @@ final class PopoverViewController: NSViewController {
                 if self.currentTab == .playlists {
                     self.showError(error.localizedDescription)
                 }
+                self.updateStatusLabel()
             }
         }
         dataTasks.append(TrackedDataTask(id: taskID, task: task))
@@ -562,6 +620,7 @@ final class PopoverViewController: NSViewController {
             likedLoaded = false
         }
         likedLoading = true
+        updateStatusLabel()
         let epoch = dataEpoch
         let taskID = UUID()
         let task = Task { [weak self] in
@@ -580,14 +639,17 @@ final class PopoverViewController: NSViewController {
                 self.likedLoaded = true
                 self.likedLoading = false
                 if self.currentTab == .liked {
+                    self.showError("")
                     let previous = self.tableView.selectedRow
                     self.rows = self.likedTracks.map { .track($0, contextURI: nil) }
                     self.tableView.reloadData()
                     self.restoreSelectionOrFirst(previous)
                 }
+                self.updateStatusLabel()
             } catch is CancellationError {
                 guard self.dataEpoch == epoch else { return }
                 self.likedLoading = false
+                self.updateStatusLabel()
             } catch {
                 guard self.dataEpoch == epoch else { return }
                 self.likedLoading = false
@@ -595,6 +657,7 @@ final class PopoverViewController: NSViewController {
                 if self.currentTab == .liked {
                     self.showError(error.localizedDescription)
                 }
+                self.updateStatusLabel()
             }
         }
         dataTasks.append(TrackedDataTask(id: taskID, task: task))
@@ -668,12 +731,14 @@ final class PopoverViewController: NSViewController {
 
     private func scheduleSearch(query: String, debounce: Bool = true) {
         searchTask?.cancel()
+        searchTask = nil
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         currentSearchQuery = trimmed
         guard !trimmed.isEmpty else {
             lastSearchRows = []
             rows = []
             tableView.reloadData()
+            updateStatusLabel()
             return
         }
         let api = self.api
@@ -686,16 +751,21 @@ final class PopoverViewController: NSViewController {
                 let results = try await api.search(query: trimmed)
                 guard !Task.isCancelled, let self else { return }
                 guard self.currentSearchQuery == trimmed, self.currentTab == .search else { return }
+                self.searchTask = nil
+                self.showError("")
                 self.applySearchResults(results)
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, let self else { return }
+                self.searchTask = nil
                 if self.currentTab == .search {
                     self.showError(error.localizedDescription)
                 }
+                self.updateStatusLabel()
             }
         }
+        updateStatusLabel()
     }
 
     private func applySearchResults(_ results: SpotifySearchResponse) {
@@ -716,6 +786,7 @@ final class PopoverViewController: NSViewController {
         rows = newRows
         tableView.reloadData()
         selectedFirstIfNeeded()
+        updateStatusLabel()
     }
 
     private func clearSearch() {
@@ -726,6 +797,7 @@ final class PopoverViewController: NSViewController {
         lastSearchRows = []
         rows = []
         tableView.reloadData()
+        updateStatusLabel()
     }
 
     // MARK: Playlist drill-down

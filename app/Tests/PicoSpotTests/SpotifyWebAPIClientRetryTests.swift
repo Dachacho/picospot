@@ -250,6 +250,61 @@ private func makeMockSession() -> URLSession {
         #expect(requests[1].url?.query == "ids=track-1")
     }
 
+    @Test func rateLimited429WithLongRetryAfterFailsFast() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { _ in
+            (
+                mockResponse(status: 429, headers: ["Retry-After": "60"]),
+                Data("rate limited".utf8)
+            )
+        }
+        defer { MockURLProtocol.reset() }
+
+        do {
+            _ = try await client.playlists()
+            Issue.record("Expected rateLimited error")
+        } catch let error as SpotifyAPIError {
+            #expect(error == .rateLimited)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(MockURLProtocol.requests.count == 1)
+    }
+
+    @Test func playlistTracksFallsBackToItemsEndpointOn403() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { request in
+            if request.url?.path.hasSuffix("/tracks") == true {
+                return (mockResponse(status: 403), Data("forbidden".utf8))
+            }
+            let body = """
+            {"items":[{"item":{"id":"t1","uri":"spotify:track:t1","name":"Fallback Track","duration_ms":120000}}],"next":null}
+            """
+            return (mockResponse(status: 200), Data(body.utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        let page = try await client.playlistTracks(playlistID: "pl1")
+        #expect(page.itemList.first?.track?.name == "Fallback Track")
+        #expect(MockURLProtocol.requests.count == 2)
+        #expect(MockURLProtocol.requests[0].url?.path == "/v1/playlists/pl1/tracks")
+        #expect(MockURLProtocol.requests[1].url?.path == "/v1/playlists/pl1/items")
+    }
+
     @Test func likeAndUnlikeUsePutAndDeleteWithIDsQuery() async throws {
         let tokens = makeTokenProvider(
             validToken: { "token" },

@@ -18,7 +18,7 @@ enum OAuthError: LocalizedError, Equatable {
         case .invalidAuthorizationURL:
             return "Could not build the Spotify authorization URL."
         case .listenerFailed(let detail):
-            return "Could not start the local login callback listener (port 8888): \(detail)"
+            return "Could not start the local login callback listener (port \(OAuthPKCEClient.callbackPort.rawValue)): \(detail)"
         case .authorizationDenied(let detail):
             return "Spotify login was cancelled or denied: \(detail)"
         case .stateMismatch:
@@ -65,6 +65,10 @@ struct OAuthPKCEClient: Sendable {
     static let authorizeEndpoint = "https://accounts.spotify.com/authorize"
     static let tokenEndpoint = "https://accounts.spotify.com/api/token"
 
+    static let streamingScopes: [String] = [
+        "streaming",
+    ]
+
     static let scopes: [String] = [
         "streaming",
         "user-read-playback-state",
@@ -100,7 +104,7 @@ struct OAuthPKCEClient: Sendable {
         return PKCEPair(verifier: verifier, challenge: challenge(for: verifier), state: state)
     }
 
-    static func authorizationURL(clientID: String, pkce: PKCEPair) -> URL? {
+    static func authorizationURL(clientID: String, pkce: PKCEPair, scopes: [String] = Self.scopes) -> URL? {
         var components = URLComponents(string: authorizeEndpoint)
         components?.queryItems = [
             URLQueryItem(name: "response_type", value: "code"),
@@ -123,9 +127,9 @@ struct OAuthPKCEClient: Sendable {
 
     // MARK: Flows
 
-    func authenticate(clientID: String) async throws -> OAuthTokenResponse {
+    func authenticate(clientID: String, scopes: [String] = Self.scopes) async throws -> OAuthTokenResponse {
         let pkce = Self.makePKCE()
-        guard let authURL = Self.authorizationURL(clientID: clientID, pkce: pkce) else {
+        guard let authURL = Self.authorizationURL(clientID: clientID, pkce: pkce, scopes: scopes) else {
             throw OAuthError.invalidAuthorizationURL
         }
 
@@ -137,7 +141,11 @@ struct OAuthPKCEClient: Sendable {
             NSWorkspace.shared.open(authURL)
         }
 
-        let callbackURL = try await loopback.waitForCallback(timeout: .seconds(300))
+        let callbackURL = try await withTaskCancellationHandler {
+            try await loopback.waitForCallback(timeout: .seconds(300))
+        } onCancel: {
+            loopback.cancel()
+        }
         // Immediately stop listening before doing any network exchange.
         loopback.cancel()
 

@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var isReconnecting = false
     private var reconnectAttempts = 0
     private var artworkTask: Task<Void, Never>?
+    private var signInTask: Task<Void, Never>?
 
     override init() {
         let keychain = KeychainStore()
@@ -85,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        signInTask?.cancel()
         artworkTask?.cancel()
         popoverVC.handlePopoverClosed()
         engine?.shutdown()
@@ -132,11 +134,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: Auth / Connection
 
     private func bootstrapAuth() async {
+        if let storedClientID = await auth.storedClientID(),
+           storedClientID == OAuthPKCEClient.defaultClientID {
+            // Migrate away from the globally rate-limited shared librespot Client ID.
+            forceSignOut(
+                message: "Spotify rate-limits the shared Client ID. Paste your own Client ID from developer.spotify.com/dashboard to load playlists, liked songs, and search.",
+                preserveClientID: false
+            )
+            return
+        }
         if await auth.hasCredentials() {
             isSignedIn = true
             statusBar.setSignedIn(true)
             popoverVC.showMain()
-            await connectWithStoredToken(forceRefresh: false)
+            if await auth.hasStreamingCredentials() {
+                await connectWithStoredToken(forceRefresh: false)
+            } else {
+                await authorizeStreamingAndConnect()
+            }
         } else {
             isSignedIn = false
             statusBar.setSignedIn(false)
@@ -148,29 +163,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func beginSignIn(clientID: String) {
+        signInTask?.cancel()
+        signInTask = nil
         popoverVC.setOnboardingBusy(true)
-        Task { [weak self] in
-            guard let self else { return }
+        signInTask = Task { [weak self] in
+            // Brief yield so a cancelled previous listener finishes tearing down its socket.
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled, let self else { return }
             do {
                 let token = try await self.auth.signIn(clientID: clientID)
+                guard !Task.isCancelled else { return }
+                self.signInTask = nil
                 self.isSignedIn = true
                 self.reconnectAttempts = 0
                 self.statusBar.setSignedIn(true)
                 self.popoverVC.setOnboardingBusy(false)
                 self.popoverVC.showMain()
                 self.engine?.connectWithToken(token)
+            } catch is CancellationError {
+                return
             } catch {
+                self.signInTask = nil
                 self.popoverVC.setOnboardingBusy(false)
                 self.popoverVC.showOnboardingError(error.localizedDescription)
             }
         }
     }
 
+    private func authorizeStreamingAndConnect() async {
+        do {
+            let streamingToken = try await auth.signInStreaming()
+            engine?.connectWithToken(streamingToken)
+        } catch is CancellationError {
+            return
+        } catch {
+            popoverVC.showError("Audio engine sign-in failed: \(error.localizedDescription)")
+        }
+    }
+
     private func connectWithStoredToken(forceRefresh: Bool) async {
         do {
             let token = forceRefresh
-                ? try await auth.forceRefreshAccessToken()
-                : try await auth.validAccessToken()
+                ? try await auth.forceRefreshStreamingAccessToken()
+                : try await auth.validStreamingAccessToken()
             engine?.connectWithToken(token)
         } catch {
             if Self.isInvalidGrant(error) {
@@ -268,7 +303,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 deviceID = device
                 isReconnecting = false
                 reconnectAttempts = 0
-                popoverVC.showError("")
             case .connecting:
                 deviceID = nil
             case .disconnected:

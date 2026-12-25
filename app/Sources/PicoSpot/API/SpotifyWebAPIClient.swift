@@ -106,6 +106,18 @@ final class SpotifyWebAPIClient: Sendable {
         return components?.url
     }
 
+    static func playlistItemsURL(playlistID: String, offset: Int, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("v1/playlists/\(playlistID)/items"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        return components?.url
+    }
+
     static func likedSongsURL(offset: Int, baseURL: URL = baseURL) -> URL? {
         var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/tracks"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
@@ -155,8 +167,17 @@ final class SpotifyWebAPIClient: Sendable {
         guard let url = Self.playlistTracksURL(playlistID: playlistID, offset: offset, baseURL: baseURL) else {
             throw SpotifyAPIError.invalidURL
         }
-        let data = try await execute(makeRequest(url: url, method: "GET"))
-        return try Self.decode(Paging<SpotifyPlaylistTrackItem>.self, from: data)
+        do {
+            let data = try await execute(makeRequest(url: url, method: "GET"))
+            return try Self.decode(Paging<SpotifyPlaylistTrackItem>.self, from: data)
+        } catch let SpotifyAPIError.httpError(status, _) where status == 403 || status == 404 {
+            // 2026 Spotify Web API migrated `/playlists/{id}/tracks` -> `/playlists/{id}/items`.
+            guard let fallbackURL = Self.playlistItemsURL(playlistID: playlistID, offset: offset, baseURL: baseURL) else {
+                throw SpotifyAPIError.invalidURL
+            }
+            let data = try await execute(makeRequest(url: fallbackURL, method: "GET"))
+            return try Self.decode(Paging<SpotifyPlaylistTrackItem>.self, from: data)
+        }
     }
 
     func likedSongs(offset: Int = 0) async throws -> Paging<SpotifySavedTrack> {
@@ -263,11 +284,16 @@ final class SpotifyWebAPIClient: Sendable {
             case 401 where !didRefresh:
                 didRefresh = true
                 token = try await tokens.forceRefresh(token)
-            case 429 where rateLimitAttempts < 2:
-                rateLimitAttempts += 1
+            case 429:
                 let delay = Self.retryDelay(from: http) ?? 1
-                if delay > 0 {
-                    try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                // Never hang the UI for long Retry-After windows (e.g. 60s+).
+                if rateLimitAttempts < 2, delay <= 5 {
+                    rateLimitAttempts += 1
+                    if delay > 0 {
+                        try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
+                    }
+                } else {
+                    throw SpotifyAPIError.rateLimited
                 }
             default:
                 if http.statusCode == 401 {

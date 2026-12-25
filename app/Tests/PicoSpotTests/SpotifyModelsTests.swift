@@ -133,6 +133,39 @@ import Testing
         #expect(page.next == nil)
     }
 
+    @Test func pagingCompactsNullEntriesAndDecodesPlaylistItemKey() throws {
+        let playlistsJSON = """
+        {"items":[null,{"id":"p1","name":"Keep"},null],"next":null,"total":3}
+        """
+        let playlists = try SpotifyWebAPIClient.decode(
+            Paging<SpotifyPlaylist>.self,
+            from: Data(playlistsJSON.utf8)
+        )
+        #expect(playlists.itemList.count == 1)
+        #expect(playlists.itemList.first?.id == "p1")
+
+        let itemsJSON = """
+        {
+          "items": [
+            {
+              "item": {
+                "id": "t9",
+                "uri": "spotify:track:t9",
+                "name": "Via Items Endpoint",
+                "duration_ms": 180000
+              }
+            }
+          ],
+          "next": null
+        }
+        """
+        let trackPage = try SpotifyWebAPIClient.decode(
+            Paging<SpotifyPlaylistTrackItem>.self,
+            from: Data(itemsJSON.utf8)
+        )
+        #expect(trackPage.itemList.first?.track?.name == "Via Items Endpoint")
+    }
+
     @Test func playlistTracksMinimalFieldsPayloadWithNullTrack() throws {
         let json = """
         {
