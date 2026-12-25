@@ -118,6 +118,11 @@ final class PopoverViewController: NSViewController {
         rootView.material = .popover
         rootView.blendingMode = .behindWindow
         rootView.state = .active
+        rootView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            rootView.widthAnchor.constraint(equalToConstant: 340),
+            rootView.heightAnchor.constraint(equalToConstant: 480),
+        ])
         self.view = rootView
 
         setupMainUI()

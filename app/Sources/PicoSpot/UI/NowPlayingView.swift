@@ -59,12 +59,14 @@ final class NowPlayingView: NSView {
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         artistLabel.font = .systemFont(ofSize: 11)
         artistLabel.textColor = .secondaryLabelColor
         artistLabel.lineBreakMode = .byTruncatingTail
         artistLabel.maximumNumberOfLines = 1
+        artistLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         artistLabel.translatesAutoresizingMaskIntoConstraints = false
 
         configureSymbolButton(heartButton, symbol: "heart", action: #selector(heartPressed))
