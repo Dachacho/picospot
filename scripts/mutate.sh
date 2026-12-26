@@ -14,17 +14,18 @@ WORKERS_ROOT="$APP_DIR/.build/mutate-workers"
 
 echo "=== PicoSpot Mutation Testing ==="
 
-# Verify baseline passes in app/ (reuses existing app/.build).
-SWIFT_FLAGS=()
-if [[ "${SWIFTPM_DISABLE_SANDBOX:-0}" == "1" ]]; then
-    SWIFT_FLAGS+=(--disable-sandbox)
-fi
-
 echo "Running baseline swift test..."
-(cd "$APP_DIR" && swift test "${SWIFT_FLAGS[@]}" --quiet) || {
-    echo "[ERROR] Baseline tests failed before mutation testing!"
-    exit 1
-}
+if [[ "${SWIFTPM_DISABLE_SANDBOX:-0}" == "1" ]]; then
+    (cd "$APP_DIR" && swift test --disable-sandbox --quiet) || {
+        echo "[ERROR] Baseline tests failed before mutation testing!"
+        exit 1
+    }
+else
+    (cd "$APP_DIR" && swift test --quiet) || {
+        echo "[ERROR] Baseline tests failed before mutation testing!"
+        exit 1
+    }
+fi
 
 python3 - "$APP_DIR" "$WORKERS_ROOT" "${SWIFTPM_DISABLE_SANDBOX:-0}" <<'EOF'
 import concurrent.futures
