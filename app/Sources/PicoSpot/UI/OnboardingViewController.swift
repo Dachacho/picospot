@@ -23,7 +23,7 @@ final class OnboardingViewController: NSViewController {
 
     private let soloistKeyHeading = NSTextField(labelWithString: "Soloist API Key")
     private let soloistKeyField = NSSecureTextField()
-    private let soloistHintLabel = NSTextField(labelWithString: "Enables native lossless audio playback.")
+    private let soloistHintLabel = NSTextField(labelWithString: "From Spotify Developer Dashboard — enables native playback.")
 
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let signInButton = NSButton(title: "Sign in with Spotify", target: nil, action: nil)
@@ -164,6 +164,14 @@ final class OnboardingViewController: NSViewController {
     func showError(_ message: String) {
         statusLabel.isHidden = message.isEmpty
         statusLabel.stringValue = message
+    }
+
+    func setSoloistBinaryMissing(_ missing: Bool) {
+        if missing {
+            showError("Soloist binary missing. Place it at ~/Library/Application Support/PicoSpot/bin/soloist or install via Homebrew.")
+        } else {
+            showError("")
+        }
     }
 
     func focusClientID() {

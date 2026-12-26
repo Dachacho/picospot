@@ -176,6 +176,20 @@ final class ActionsPanelView: NSView {
         activate(command)
     }
 
+    func adjustVolume(byFractionDelta delta: Double) -> Bool {
+        guard selectedIndex == Command.volume.rawValue else { return false }
+        let raw = Double(volume) + delta * Double(UInt16.max)
+        let clamped = max(0, min(Double(UInt16.max), raw))
+        let next = UInt16(clamped.rounded())
+        volume = next
+        if next > 0 {
+            lastNonZeroVolume = next
+        }
+        updateVolumeVisuals()
+        onSetVolume?(next)
+        return true
+    }
+
     private func activate(_ command: Command) {
         switch command {
         case .like:

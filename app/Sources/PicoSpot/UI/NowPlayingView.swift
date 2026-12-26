@@ -244,6 +244,8 @@ final class NowPlayingView: NSView {
         let symbol = isPlaying ? "pause.fill" : "play.fill"
         playPauseButton.setSymbol(symbol, pointSize: 16, weight: .semibold, accessibility: isPlaying ? "Pause" : "Play")
         playPauseButton.normalTint = PicoSpotTheme.primaryInk
+        playPauseButton.alphaValue = (state == .loading ? 0.55 : 1.0)
+        playPauseButton.toolTip = (state == .loading ? "Buffering…" : "Play / Pause")
         updateControlsEnabled()
     }
 
