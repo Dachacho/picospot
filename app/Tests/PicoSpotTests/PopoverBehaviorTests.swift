@@ -146,7 +146,13 @@ private final class PopoverTestCounter: @unchecked Sendable {
             onRequestClose: onRequestClose
         )
         configure(&actions)
-        let vc = PopoverViewController(api: api, artworkCache: cache, actions: actions)
+        let vc = PopoverViewController(
+            api: api,
+            artworkCache: cache,
+            actions: actions,
+            searchDebounceInterval: .zero,
+            progressTimerInterval: 0.02
+        )
         vc.loadViewIfNeeded()
         vc.showMain()
         return (vc, session)

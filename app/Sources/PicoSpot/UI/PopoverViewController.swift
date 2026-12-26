@@ -104,6 +104,8 @@ final class PopoverViewController: NSViewController {
     private let api: SpotifyWebAPIClient
     private let artworkCache: ArtworkCache
     private let actions: PopoverActions
+    private let searchDebounceInterval: Duration
+    private let progressTimerInterval: TimeInterval
     private let onboardingVC = OnboardingViewController()
 
     private let rootView = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 340, height: 480))
@@ -181,10 +183,18 @@ final class PopoverViewController: NSViewController {
     private var shuffleOn = false
     private var repeatMode: RepeatMode = .off
 
-    init(api: SpotifyWebAPIClient, artworkCache: ArtworkCache, actions: PopoverActions) {
+    init(
+        api: SpotifyWebAPIClient,
+        artworkCache: ArtworkCache,
+        actions: PopoverActions,
+        searchDebounceInterval: Duration = .milliseconds(250),
+        progressTimerInterval: TimeInterval = 1.0
+    ) {
         self.api = api
         self.artworkCache = artworkCache
         self.actions = actions
+        self.searchDebounceInterval = searchDebounceInterval
+        self.progressTimerInterval = progressTimerInterval
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -931,7 +941,7 @@ final class PopoverViewController: NSViewController {
         let shouldRun = isPopoverVisible && playbackState == .playing && !isOnboardingVisible
         if shouldRun {
             guard progressTimer == nil else { return }
-            let timer = Timer(timeInterval: 1.0, target: self, selector: #selector(progressTick), userInfo: nil, repeats: true)
+            let timer = Timer(timeInterval: progressTimerInterval, target: self, selector: #selector(progressTick), userInfo: nil, repeats: true)
             RunLoop.main.add(timer, forMode: .common)
             progressTimer = timer
         } else {
@@ -1312,11 +1322,12 @@ final class PopoverViewController: NSViewController {
         updateStatusLabel()
 
         let api = self.api
+        let debounceInterval = self.searchDebounceInterval
         searchTask = Task { [weak self] in
-            if debounce {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard !Task.isCancelled else { return }
+            if debounce && debounceInterval > .zero {
+                try? await Task.sleep(for: debounceInterval)
             }
+            guard !Task.isCancelled else { return }
             do {
                 let results = try await api.search(query: trimmed)
                 guard !Task.isCancelled, let self else { return }

@@ -579,7 +579,7 @@ final class EngineBridge {
 
     private func waitForWebSocketAndConnect(portFileURL: URL) async {
         var port: Int?
-        for _ in 0..<100 {
+        for _ in 0..<500 {
             if Task.isCancelled || isShutdown { return }
             if let raw = try? String(contentsOf: portFileURL, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -587,7 +587,7 @@ final class EngineBridge {
                 port = parsed
                 break
             }
-            try? await Task.sleep(for: .milliseconds(100))
+            try? await Task.sleep(for: .milliseconds(20))
         }
 
         guard !Task.isCancelled, !isShutdown else { return }

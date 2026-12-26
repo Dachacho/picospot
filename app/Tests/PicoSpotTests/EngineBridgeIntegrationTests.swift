@@ -157,7 +157,7 @@ import Testing
             if events.contains(.playbackState(.paused, positionMs: nil, durationMs: 200_000)) {
                 break
             }
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(10))
         }
 
         // 1. API key arrived via stdin
@@ -201,7 +201,7 @@ import Testing
                     break
                 }
             }
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(10))
         }
 
         let commandNames: [String] = recordedCommands.compactMap { line in
@@ -230,26 +230,33 @@ import Testing
         let root = fm.temporaryDirectory.appendingPathComponent("picospot-orphan-\(UUID().uuidString)", isDirectory: true)
         let dataDir = root.appendingPathComponent("data", isDirectory: true)
         let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
-        // Compile a tiny valid ad-hoc signed Mach-O executable literally named
-        // `soloist` so Darwin `proc_pidpath` resolves its lastPathComponent as "soloist".
-        let orphanSource = root.appendingPathComponent("soloist.c")
-        let orphanBinary = root.appendingPathComponent("soloist")
+        // Reuse a cached ad-hoc signed Mach-O executable literally named `soloist`
+        // so Darwin `proc_pidpath` resolves its lastPathComponent as "soloist" without
+        // invoking `/usr/bin/cc` on every test run.
+        let cachedBinDir = fm.temporaryDirectory.appendingPathComponent("picospot-test-soloist-v1", isDirectory: true)
+        let orphanBinary = cachedBinDir.appendingPathComponent("soloist")
         let dummyLauncher = root.appendingPathComponent("dummy_soloist")
         try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cachedBinDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
 
-        try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(
-            to: orphanSource,
-            atomically: true,
-            encoding: .utf8
-        )
-        let cc = Process()
-        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
-        cc.arguments = [orphanSource.path, "-o", orphanBinary.path]
-        try cc.run()
-        cc.waitUntilExit()
-        #expect(cc.terminationStatus == 0)
+        if !fm.isExecutableFile(atPath: orphanBinary.path) {
+            let orphanSource = root.appendingPathComponent("soloist.c")
+            let tmpBinary = root.appendingPathComponent("soloist")
+            try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(
+                to: orphanSource,
+                atomically: true,
+                encoding: .utf8
+            )
+            let cc = Process()
+            cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+            cc.arguments = [orphanSource.path, "-o", tmpBinary.path]
+            try cc.run()
+            cc.waitUntilExit()
+            #expect(cc.terminationStatus == 0)
+            try? fm.moveItem(at: tmpBinary, to: orphanBinary)
+        }
 
         let orphan = Process()
         orphan.executableURL = orphanBinary
@@ -262,7 +269,7 @@ import Testing
             }
         }
         // Confirm the orphan stays genuinely alive before EngineBridge starts.
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(15))
         #expect(orphan.isRunning)
 
         try "\(orphanPID)\n".write(
@@ -290,7 +297,7 @@ import Testing
         // Bounded check (do not hang 30s if cleanup is broken).
         let deadline = Date().addingTimeInterval(1.5)
         while orphan.isRunning && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(25))
+            try await Task.sleep(for: .milliseconds(5))
         }
 
         // Orphaned `soloist` must have been terminated before launch.
