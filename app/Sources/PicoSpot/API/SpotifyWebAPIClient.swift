@@ -151,7 +151,111 @@ final class SpotifyWebAPIClient: Sendable {
         return components?.url
     }
 
+    static func recentlyPlayedURL(limit: Int = 50, baseURL: URL = baseURL) -> URL? {
+        recentlyPlayedURL(limit: limit, before: nil, baseURL: baseURL)
+    }
+
+    static func recentlyPlayedURL(limit: Int = 50, before: String?, baseURL: URL = baseURL) -> URL? {
+        var items = [URLQueryItem(name: "limit", value: String(min(50, max(1, limit))))]
+        if let before, !before.isEmpty {
+            items.append(URLQueryItem(name: "before", value: before))
+        }
+        return baseURL.appendingPathComponent("v1/me/player/recently-played").appending(queryItems: items)
+    }
+
+    static func albumTracksURL(albumID: String, offset: Int = 0, baseURL: URL = baseURL) -> URL? {
+        baseURL.appendingPathComponent("v1/albums/\(albumID)/tracks").appending(queryItems: [
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ])
+    }
+
+    static func artistTopTracksURL(artistID: String, baseURL: URL = baseURL) -> URL? {
+        baseURL.appendingPathComponent("v1/artists/\(artistID)/top-tracks")
+    }
+
+    static func artistAlbumsURL(artistID: String, offset: Int = 0, baseURL: URL = baseURL) -> URL? {
+        baseURL.appendingPathComponent("v1/artists/\(artistID)/albums").appending(queryItems: [
+            URLQueryItem(name: "include_groups", value: "album,single"),
+            URLQueryItem(name: "limit", value: "20"),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ])
+    }
+
+    static func queueURL(baseURL: URL = baseURL) -> URL? {
+        baseURL.appendingPathComponent("v1/me/player/queue")
+    }
+
+    static func addToQueueURL(uri: String, deviceID: String? = nil, baseURL: URL = baseURL) -> URL? {
+        var items = [URLQueryItem(name: "uri", value: uri)]
+        if let deviceID, !deviceID.isEmpty {
+            items.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        return queueURL(baseURL: baseURL)?.appending(queryItems: items)
+    }
+
+    static func devicesURL(baseURL: URL = baseURL) -> URL? {
+        baseURL.appendingPathComponent("v1/me/player/devices")
+    }
+
+    static func transferPlaybackURL(baseURL: URL = baseURL) -> URL? {
+        baseURL.appendingPathComponent("v1/me/player")
+    }
+
     // MARK: API Methods
+
+    private func get<Response: Decodable>(_ url: URL?) async throws -> Response {
+        guard let url else { throw SpotifyAPIError.invalidURL }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        return try Self.decode(Response.self, from: data)
+    }
+
+    func recentlyPlayed(limit: Int = 50) async throws -> SpotifyRecentlyPlayedResponse {
+        try await get(Self.recentlyPlayedURL(limit: limit, baseURL: baseURL))
+    }
+
+    func recentlyPlayed(limit: Int = 50, before: String?) async throws -> CursorPaging<SpotifyPlayHistoryItem> {
+        try await get(Self.recentlyPlayedURL(limit: limit, before: before, baseURL: baseURL))
+    }
+
+    func albumTracks(albumID: String, offset: Int = 0) async throws -> Paging<SpotifyTrack> {
+        try await get(Self.albumTracksURL(albumID: albumID, offset: offset, baseURL: baseURL))
+    }
+
+    func artistTopTracks(artistID: String) async throws -> [SpotifyTrack] {
+        let response: SpotifyArtistTopTracksResponse = try await get(
+            Self.artistTopTracksURL(artistID: artistID, baseURL: baseURL)
+        )
+        return response.tracks
+    }
+
+    func artistAlbums(artistID: String, offset: Int = 0) async throws -> Paging<SpotifyAlbum> {
+        try await get(Self.artistAlbumsURL(artistID: artistID, offset: offset, baseURL: baseURL))
+    }
+
+    func queue() async throws -> SpotifyQueueResponse {
+        try await get(Self.queueURL(baseURL: baseURL))
+    }
+
+    func addToQueue(uri: String, deviceID: String? = nil) async throws {
+        guard let url = Self.addToQueueURL(uri: uri, deviceID: deviceID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        _ = try await execute(makeRequest(url: url, method: "POST"))
+    }
+
+    func devices() async throws -> [SpotifyDevice] {
+        let response: SpotifyDevicesResponse = try await get(Self.devicesURL(baseURL: baseURL))
+        return response.devices
+    }
+
+    func transferPlayback(deviceID: String, play: Bool = true) async throws {
+        guard let url = Self.transferPlaybackURL(baseURL: baseURL) else { throw SpotifyAPIError.invalidURL }
+        var request = makeRequest(url: url, method: "PUT")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(SpotifyTransferPlaybackRequest(deviceIDs: [deviceID], play: play))
+        _ = try await execute(request)
+    }
 
     func search(query: String) async throws -> SpotifySearchResponse {
         guard let url = Self.searchURL(query: query, baseURL: baseURL) else {

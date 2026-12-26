@@ -1,5 +1,20 @@
 import Foundation
 
+private func spotifyID(kind: String, id: String?, uri: String?) -> String? {
+    if let id, !id.isEmpty { return id }
+    let prefix = "spotify:\(kind):"
+    guard let uri, uri.hasPrefix(prefix) else { return nil }
+    let suffix = uri.dropFirst(prefix.count)
+    return suffix.isEmpty ? nil : String(suffix)
+}
+
+private func openSpotifyURL(kind: String, id: String?, uri: String?) -> URL? {
+    guard let value = spotifyID(kind: kind, id: id, uri: uri),
+          value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") })
+    else { return nil }
+    return URL(string: "https://open.spotify.com/\(kind)/\(value)")
+}
+
 struct SpotifyImage: Codable, Sendable, Equatable {
     let url: String
     let width: Int?
@@ -16,6 +31,10 @@ struct SpotifyArtist: Codable, Sendable, Equatable {
         if let uri { return uri }
         if let id { return "spotify:artist:\(id)" }
         return nil
+    }
+
+    var spotifyWebURL: URL? {
+        openSpotifyURL(kind: "artist", id: id, uri: spotifyURI)
     }
 
     var displayImageURL: URL? {
@@ -55,6 +74,10 @@ struct SpotifyAlbum: Codable, Sendable, Equatable {
 
     var artistNames: String {
         (artists ?? []).map(\.name).joined(separator: ", ")
+    }
+
+    var spotifyWebURL: URL? {
+        openSpotifyURL(kind: "album", id: id, uri: spotifyURI)
     }
 
     var displayImageURL: URL? {
@@ -103,6 +126,10 @@ struct SpotifyTrack: Codable, Sendable, Equatable {
         (artists ?? []).map(\.name).joined(separator: ", ")
     }
 
+    var spotifyWebURL: URL? {
+        openSpotifyURL(kind: "track", id: id, uri: uri)
+    }
+
     var displayImageURL: URL? {
         album?.displayImageURL
     }
@@ -111,6 +138,137 @@ struct SpotifyTrack: Codable, Sendable, Equatable {
         let prefix = "spotify:track:"
         guard uri.hasPrefix(prefix) else { return nil }
         return String(uri.dropFirst(prefix.count))
+    }
+
+    func withAlbum(_ album: SpotifyAlbum) -> SpotifyTrack {
+        SpotifyTrack(id: id, uri: uri, name: name, durationMs: durationMs, artists: artists, album: album)
+    }
+}
+
+struct SpotifyRecentlyPlayedItem: Codable, Sendable, Equatable {
+    let track: SpotifyTrack?
+    let playedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case track
+        case playedAt = "played_at"
+    }
+}
+
+typealias SpotifyRecentlyPlayedResponse = CursorPaging<SpotifyRecentlyPlayedItem>
+
+struct SpotifyContext: Codable, Sendable, Equatable {
+    let type: String?
+    let uri: String?
+}
+
+struct SpotifyPlayHistoryItem: Codable, Sendable, Equatable {
+    let track: SpotifyTrack
+    let playedAt: String?
+    let context: SpotifyContext?
+
+    enum CodingKeys: String, CodingKey {
+        case track, context
+        case playedAt = "played_at"
+    }
+}
+
+struct SpotifyCursors: Codable, Sendable, Equatable {
+    let before: String?
+    let after: String?
+}
+
+struct CursorPaging<T: Codable & Sendable>: Codable, Sendable {
+    let items: [T]?
+    let next: String?
+    let cursors: SpotifyCursors?
+    let limit: Int?
+
+    var itemList: [T] { items ?? [] }
+}
+
+extension CursorPaging: Equatable where T: Equatable {}
+
+extension CursorPaging {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        items = try container.decodeIfPresent([T?].self, forKey: .items)?.compactMap { $0 }
+        next = try container.decodeIfPresent(String.self, forKey: .next)
+        cursors = try container.decodeIfPresent(SpotifyCursors.self, forKey: .cursors)
+        limit = try container.decodeIfPresent(Int.self, forKey: .limit)
+    }
+}
+
+struct SpotifyArtistTopTracksResponse: Codable, Sendable, Equatable {
+    let tracks: [SpotifyTrack]
+}
+
+struct SpotifyQueueResponse: Codable, Sendable, Equatable {
+    let currentlyPlaying: SpotifyTrack?
+    let queue: [SpotifyTrack]
+
+    enum CodingKeys: String, CodingKey {
+        case currentlyPlaying = "currently_playing"
+        case queue
+    }
+}
+
+extension SpotifyQueueResponse {
+    // Episodes can have all required SpotifyTrack fields, including name and URI.
+    private struct QueueItem: Decodable {
+        let track: SpotifyTrack?
+
+        private enum CodingKeys: CodingKey { case type }
+
+        init(from decoder: Decoder) {
+            let fields = try? decoder.container(keyedBy: CodingKeys.self)
+            let type = try? fields?.decode(String.self, forKey: .type)
+            guard type == nil || type == "track",
+                  let item = try? SpotifyTrack(from: decoder),
+                  item.trackIDFromURI != nil || item.uri.hasPrefix("spotify:local:") else {
+                track = nil
+                return
+            }
+            track = item
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        currentlyPlaying = try container.decodeIfPresent(QueueItem.self, forKey: .currentlyPlaying)?.track
+        queue = try container.decodeIfPresent([QueueItem].self, forKey: .queue)?.compactMap(\.track) ?? []
+    }
+}
+
+struct SpotifyDevice: Codable, Sendable, Equatable {
+    let id: String?
+    let isActive: Bool
+    let isPrivateSession: Bool?
+    let isRestricted: Bool?
+    let name: String
+    let type: String
+    let volumePercent: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, type
+        case isActive = "is_active"
+        case isPrivateSession = "is_private_session"
+        case isRestricted = "is_restricted"
+        case volumePercent = "volume_percent"
+    }
+}
+
+struct SpotifyDevicesResponse: Codable, Sendable, Equatable {
+    let devices: [SpotifyDevice]
+}
+
+struct SpotifyTransferPlaybackRequest: Codable, Sendable, Equatable {
+    let deviceIDs: [String]
+    let play: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case deviceIDs = "device_ids"
+        case play
     }
 }
 
@@ -144,9 +302,13 @@ struct SpotifyPlaylist: Codable, Sendable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try container.decode(String.self, forKey: .id)
-        self.name = try container.decode(String.self, forKey: .name)
+        let id = try container.decodeIfPresent(String.self, forKey: .id)
         self.uri = try container.decodeIfPresent(String.self, forKey: .uri)
+        guard let playlistID = spotifyID(kind: "playlist", id: id, uri: uri) else {
+            throw DecodingError.dataCorruptedError(forKey: .id, in: container, debugDescription: "Missing playlist ID")
+        }
+        self.id = playlistID
+        self.name = try container.decode(String.self, forKey: .name)
         self.images = try container.decodeIfPresent([SpotifyImage].self, forKey: .images)
         // 2026 Spotify Web API renamed `tracks` -> `items` on playlist objects.
         if let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {
@@ -163,6 +325,10 @@ struct SpotifyPlaylist: Codable, Sendable, Equatable {
         try container.encodeIfPresent(uri, forKey: .uri)
         try container.encodeIfPresent(images, forKey: .images)
         try container.encodeIfPresent(tracks, forKey: .tracks)
+    }
+
+    var spotifyWebURL: URL? {
+        openSpotifyURL(kind: "playlist", id: id, uri: spotifyURI)
     }
 
     var displayImageURL: URL? {

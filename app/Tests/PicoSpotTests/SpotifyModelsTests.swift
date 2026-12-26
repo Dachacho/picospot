@@ -3,7 +3,126 @@ import Testing
 @testable import PicoSpot
 
 @Suite struct SpotifyModelsTests {
+    @Test func spotifyWebURLsUseIDsOrMatchingURIs() throws {
+        let decoder = JSONDecoder()
+        let track = try decoder.decode(SpotifyTrack.self, from: Data(
+            #"{"name":"Song","uri":"spotify:track:t"}"#.utf8
+        ))
+        let album = SpotifyAlbum(id: "a", uri: nil, name: "Album", artists: nil, images: nil)
+        let artist = SpotifyArtist(id: nil, uri: "spotify:artist:b", name: "Artist", images: nil)
+        let playlist = try decoder.decode(SpotifyPlaylist.self, from: Data(
+            #"{"name":"Mix","uri":"spotify:playlist:p"}"#.utf8
+        ))
+        #expect(track.spotifyWebURL?.absoluteString == "https://open.spotify.com/track/t")
+        #expect(album.spotifyWebURL?.absoluteString == "https://open.spotify.com/album/a")
+        #expect(artist.spotifyWebURL?.absoluteString == "https://open.spotify.com/artist/b")
+        #expect(playlist.spotifyWebURL?.absoluteString == "https://open.spotify.com/playlist/p")
+        #expect(SpotifyArtist(id: nil, uri: "spotify:album:a", name: "Unknown", images: nil).spotifyWebURL == nil)
+    }
+
     // MARK: Decoding
+
+    @Test func recentHistoryKeepsUnavailableTracksAndSkipsNullItems() throws {
+        let data = Data("""
+        {"items":[null,{"track":null,"played_at":"2026-01-01T00:00:00Z"},
+          {"track":{"uri":"spotify:track:t","name":"Title"}}]}
+        """.utf8)
+        let page = try JSONDecoder().decode(SpotifyRecentlyPlayedResponse.self, from: data)
+        #expect(page.itemList.count == 2)
+        #expect(page.itemList.first?.track == nil)
+        #expect(page.itemList.first?.playedAt == "2026-01-01T00:00:00Z")
+        #expect(page.itemList.last?.track?.name == "Title")
+        #expect(page.itemList.last?.playedAt == nil)
+        let empty = try JSONDecoder().decode(SpotifyRecentlyPlayedResponse.self, from: Data("{}".utf8))
+        #expect(empty.itemList.isEmpty)
+    }
+
+    @Test func queueDecodesSimplifiedCurrentTrackWithoutUpcomingTracks() throws {
+        let data = Data(#"{"currently_playing":{"name":"Song","uri":"spotify:track:t","duration_ms":123}}"#.utf8)
+        let result = try JSONDecoder().decode(SpotifyQueueResponse.self, from: data)
+        let current = try #require(result.currentlyPlaying)
+        #expect(current.durationMs == 123)
+        #expect(current.album == nil)
+        #expect(result.queue.isEmpty)
+    }
+
+    @Test func historyCompactsNullItemsAndPreservesCursors() throws {
+        let data = Data("""
+        {"items":[null,{"track":{"uri":"spotify:track:t","name":"Title"},
+          "played_at":"2026-01-01T00:00:00Z","context":{"type":"album","uri":"spotify:album:a"}},
+          {"track":{"uri":"spotify:track:t","name":"Title"},"context":null}],
+          "next":"https://example.org/next","cursors":{"before":"100","after":"200"},"limit":20}
+        """.utf8)
+        typealias History = CursorPaging<SpotifyPlayHistoryItem>
+        let page = try JSONDecoder().decode(History.self, from: data)
+        #expect(page.itemList.map(\.track.name) == ["Title", "Title"])
+        #expect(page.itemList.first?.playedAt == "2026-01-01T00:00:00Z")
+        #expect(page.itemList.first?.context == SpotifyContext(type: "album", uri: "spotify:album:a"))
+        #expect(page.itemList.last?.context == nil)
+        #expect(page.itemList.last?.playedAt == nil)
+        #expect(page.next == "https://example.org/next")
+        #expect(page.cursors == SpotifyCursors(before: "100", after: "200"))
+        #expect(page.limit == 20)
+        let empty = try JSONDecoder().decode(History.self, from: Data(#"{"items":null}"#.utf8))
+        #expect(empty.items == nil)
+        #expect(empty.itemList.isEmpty)
+    }
+
+    @Test func simplifiedTrackCanInheritAlbumArtwork() throws {
+        let data = Data("""
+        {"tracks":[{"id":"t","name":"Title","uri":"spotify:track:t","duration_ms":456,
+                    "artists":[{"name":"Artist"}]}]}
+        """.utf8)
+        let response = try JSONDecoder().decode(SpotifyArtistTopTracksResponse.self, from: data)
+        let track = try #require(response.tracks.first)
+        let image = SpotifyImage(url: "https://example.org/art", width: 80, height: 80)
+        let album = SpotifyAlbum(id: "a", uri: nil, name: "Album", artists: nil, images: [image])
+        let enriched = track.withAlbum(album)
+        #expect(track.album == nil)
+        #expect(enriched.album == album)
+        #expect(enriched.displayImageURL?.absoluteString == image.url)
+        #expect(enriched.id == "t")
+        #expect(enriched.uri == track.uri)
+        #expect(enriched.name == track.name)
+        #expect(enriched.durationMs == 456)
+        #expect(enriched.artistNames == "Artist")
+    }
+
+    @Test func queueSkipsEpisodesAndMalformedEntriesInOrder() throws {
+        let data = Data("""
+        {"currently_playing":{"name":"Podcast","uri":"spotify:episode:e","type":"episode"},
+         "queue":[null,{"type":"track","name":"A","uri":"spotify:track:a"},
+          {"name":"Podcast","uri":"spotify:episode:e"},{"type":"episode","name":"E","uri":"spotify:track:e"},
+          {},42,{"name":"B","uri":"spotify:track:b"},null]}
+        """.utf8)
+        let result = try JSONDecoder().decode(SpotifyQueueResponse.self, from: data)
+        #expect(result.currentlyPlaying == nil)
+        #expect(result.queue.map(\.name) == ["A", "B"])
+        let empty = try JSONDecoder().decode(SpotifyQueueResponse.self, from: Data(
+            #"{"currently_playing":null,"queue":null}"#.utf8
+        ))
+        #expect(empty.currentlyPlaying == nil)
+        #expect(empty.queue.isEmpty)
+    }
+
+    @Test func connectDevicesAndTransferCodingKeys() throws {
+        let data = Data("""
+        {"devices":[{"id":"d","is_active":true,"is_private_session":false,"is_restricted":true,
+                     "name":"Desk","type":"Computer","volume_percent":34},
+                    {"id":null,"is_active":false,"name":"Phone","type":"Smartphone"}]}
+        """.utf8)
+        let response = try JSONDecoder().decode(SpotifyDevicesResponse.self, from: data)
+        #expect(response.devices == [
+            SpotifyDevice(id: "d", isActive: true, isPrivateSession: false, isRestricted: true,
+                          name: "Desk", type: "Computer", volumePercent: 34),
+            SpotifyDevice(id: nil, isActive: false, isPrivateSession: nil, isRestricted: nil,
+                          name: "Phone", type: "Smartphone", volumePercent: nil),
+        ])
+        let transfer = try JSONDecoder().decode(SpotifyTransferPlaybackRequest.self, from: Data(
+            #"{"device_ids":["d"],"play":false}"#.utf8
+        ))
+        #expect(transfer == SpotifyTransferPlaybackRequest(deviceIDs: ["d"], play: false))
+    }
 
     @Test func searchResponseDecoding() throws {
         let json = """

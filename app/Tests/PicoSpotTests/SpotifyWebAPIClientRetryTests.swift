@@ -132,6 +132,62 @@ private func makeMockSession() -> URLSession {
 }
 
 @Suite(.serialized) struct SpotifyWebAPIClientRetryTests {
+    @Test func albumQueueAndRecentURLs() {
+        typealias API = SpotifyWebAPIClient
+        #expect(API.albumTracksURL(albumID: "a", offset: 75)?.absoluteString ==
+                "https://api.spotify.com/v1/albums/a/tracks?limit=50&offset=75")
+        let queue = "https://api.spotify.com/v1/me/player/queue"
+        #expect(API.queueURL()?.absoluteString == queue)
+        #expect(API.addToQueueURL(uri: "spotify:track:t", deviceID: nil)?.absoluteString ==
+                queue + "?uri=spotify:track:t")
+        #expect(API.addToQueueURL(uri: "spotify:track:t", deviceID: "d&1")?.absoluteString ==
+                queue + "?uri=spotify:track:t&device_id=d%261")
+        #expect(API.recentlyPlayedURL()?.absoluteString ==
+                "https://api.spotify.com/v1/me/player/recently-played?limit=50")
+        #expect(API.recentlyPlayedURL(limit: 12)?.query == "limit=12")
+    }
+
+    @Test func albumQueueAndHistoryRequests() async throws {
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let tokens = makeTokenProvider(validToken: { "test" }, forceRefresh: { throw URLError(.badServerResponse) })
+        let base = URL(string: "https://example.org")!
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session, baseURL: base)
+        MockURLProtocol.reset { request in
+            guard let url = request.url, url.host == base.host else { throw URLError(.badURL) }
+            let body: String
+            switch (request.httpMethod, url.path, url.query) {
+            case ("GET", "/v1/albums/a/tracks", "limit=50&offset=50"):
+                body = #"{"items":[{"uri":"spotify:track:t","name":"Title"}],"total":51}"#
+            case ("GET", "/v1/me/player/queue", nil):
+                body = #"{"queue":[null,{"uri":"spotify:track:q","name":"Next"}]}"#
+            case ("POST", "/v1/me/player/queue", "uri=spotify:track:t&device_id=d"),
+                 ("POST", "/v1/me/player/queue", "uri=spotify:track:t"):
+                return (mockResponse(url: url, status: 204), Data())
+            case ("GET", "/v1/me/player/recently-played", "limit=50"),
+                 ("GET", "/v1/me/player/recently-played", "limit=7"):
+                body = #"{"items":[{"track":{"uri":"spotify:track:r","name":"Recent"}}]}"#
+            default:
+                throw URLError(.unsupportedURL)
+            }
+            return (mockResponse(url: url, status: 200), Data(body.utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        let album = try await client.albumTracks(albumID: "a", offset: 50)
+        #expect(album.itemList.first?.name == "Title")
+        #expect(album.total == 51)
+        let queue = try await client.queue()
+        #expect(queue.queue.map(\.name) == ["Next"])
+        try await client.addToQueue(uri: "spotify:track:t", deviceID: "d")
+        try await client.addToQueue(uri: "spotify:track:t")
+        let history = try await client.recentlyPlayed()
+        #expect(history.itemList.first?.track?.name == "Recent")
+        _ = try await client.recentlyPlayed(limit: 7)
+        #expect(MockURLProtocol.requests.suffix(4).map { $0.url?.query } ==
+                ["uri=spotify:track:t&device_id=d", "uri=spotify:track:t", "limit=50", "limit=7"])
+    }
+
     @Test func unauthorized401ForcesRefreshAndRetriesOnceWithNewBearerToken() async throws {
         let refreshCalls = TokenCounter()
         let validCalls = TokenCounter()
