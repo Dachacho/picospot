@@ -517,6 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             do {
                 try await api.addToQueue(uri: track.uri, deviceID: deviceID)
                 guard let self, self.isSignedIn, self.popover.isShown else { return }
+                self.popoverVC.refreshQueueIfVisible()
                 self.popoverVC.showInfo("Added to queue", autoDismissSeconds: 1.8)
             } catch {
                 guard let self, self.isSignedIn, self.popover.isShown else { return }

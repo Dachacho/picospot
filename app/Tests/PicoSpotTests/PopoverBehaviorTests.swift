@@ -39,6 +39,25 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private final class PopoverTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    @discardableResult
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 @Suite(.serialized) @MainActor struct PopoverBehaviorTests {
     private func makeController(
         configure: (inout PopoverActions) -> Void = { _ in },
@@ -75,6 +94,21 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         vc.loadViewIfNeeded()
         vc.showMain()
         return (vc, session)
+    }
+
+    private func makeWindow(for vc: PopoverViewController) -> NSWindow {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: 480),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentViewController = vc
+        window.setContentSize(NSSize(width: 340, height: 480))
+        vc.view.layoutSubtreeIfNeeded()
+        return window
     }
 
     private func makeKeyEvent(
@@ -344,6 +378,7 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
             session.invalidateAndCancel()
             PopoverMockURLProtocol.reset()
         }
+        vc.handlePopoverWillShow()
         vc.switchLibrary(to: .queue)
         try await waitUntil { vc.debugSnapshotCount == 1 }
         vc.debugSetSearchText("album")
@@ -353,8 +388,10 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(vc.debugRowCount == 0)
         vc.handlePopoverWillShow()
         #expect(!vc.debugIsSearching)
-        #expect(vc.debugLibraryDestination == .playlists)
-        try await waitUntil { vc.debugStatusText == "No playlists found" }
+        #expect(vc.debugSearchFieldText.isEmpty)
+        #expect(vc.debugLibraryDestination == .queue)
+        try await waitUntil { vc.debugSnapshotCount == 1 }
+        #expect(vc.debugRowCount == 1)
     }
 
     @Test func trackMenuUsesCurrentHeartAndTargetsClickedTrack() async throws {
@@ -755,5 +792,321 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         try await waitUntil { vc.debugRowCount == 3 }
         #expect(vc.debugIsStatusHidden)
         #expect(vc.debugBannerText.isEmpty)
+    }
+
+    @Test func spacebarPlaysWhenSearchIsEmptyEvenWithSearchFocusedAndTypesSpaceWhenQueryExists() throws {
+        var plays = 0
+        let (vc, session) = makeController(configure: { $0.onPlayPause = { plays += 1 } })
+        let window = makeWindow(for: vc)
+        defer {
+            window.close()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+        }
+
+        window.makeKeyAndOrderFront(nil)
+        vc.focusSearch()
+        #expect(vc.debugSearchHasFocus)
+        #expect(vc.debugSearchFieldText.isEmpty)
+
+        let space = try makeKeyEvent(keyCode: 49, characters: " ")
+        #expect(vc.debugHandleKeyDown(space) == nil)
+        #expect(plays == 1)
+
+        vc.debugSetSearchText("daft")
+        #expect(vc.debugSearchHasFocus)
+        #expect(vc.debugHandleKeyDown(space) === space)
+        #expect(plays == 1)
+    }
+
+    @Test func selectedFirstRowResetsScrollToTopAcrossListViewChanges() async throws {
+        let playlists = (1...30).map { #"{"id":"p\#($0)","name":"Playlist \#($0)"}"# }.joined(separator: ",")
+        let liked = (1...30).map {
+            #"{"track":{"id":"l\#($0)","uri":"spotify:track:l\#($0)","name":"Liked \#($0)","duration_ms":1000}}"#
+        }.joined(separator: ",")
+        let albumTracks = (1...30).map {
+            #"{"id":"a\#($0)","uri":"spotify:track:a\#($0)","name":"Album \#($0)","duration_ms":1000}"#
+        }.joined(separator: ",")
+        let searchTracks = (1...10).map {
+            #"{"id":"s\#($0)","uri":"spotify:track:s\#($0)","name":"Search \#($0)","duration_ms":1000}"#
+        }.joined(separator: ",")
+        let searchBody = #"{"tracks":{"items":[\#(searchTracks)]}}"#
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/me/playlists":
+                return (response, Data(#"{"items":[\#(playlists)],"next":null}"#.utf8))
+            case "/v1/me/tracks":
+                return (response, Data(#"{"items":[\#(liked)],"next":null}"#.utf8))
+            case "/v1/albums/a/tracks":
+                return (response, Data(#"{"items":[\#(albumTracks)],"next":null}"#.utf8))
+            case "/v1/search":
+                return (response, Data(searchBody.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        let (vc, session) = makeController()
+        let window = makeWindow(for: vc)
+        defer {
+            window.close()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.handlePopoverWillShow()
+        try await waitUntil { vc.debugRowCount == 30 }
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 30 }
+        vc.switchLibrary(to: .playlists)
+        vc.view.layoutSubtreeIfNeeded()
+        #expect(vc.debugRowCount == 30)
+
+        vc.debugScrollTo(y: 260)
+        #expect(vc.debugScrollOriginY > 0)
+        vc.switchLibrary(to: .liked)
+        #expect(vc.debugScrollOriginY == 0)
+
+        vc.debugScrollTo(y: 260)
+        #expect(vc.debugScrollOriginY > 0)
+        vc.debugSetSearchText("search")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 8 && vc.debugStatusText.isEmpty }
+        #expect(vc.debugScrollOriginY == 0)
+
+        vc.debugScrollTo(y: 260)
+        #expect(vc.debugScrollOriginY > 0)
+        vc.debugEnterAlbum(SpotifyAlbum(id: "a", uri: "spotify:album:a", name: "Album", artists: nil, images: nil))
+        try await waitUntil { vc.debugRowCount == 31 }
+        #expect(vc.debugScrollOriginY == 0)
+    }
+
+    @Test func closingPopoverDuringSearchPurgesSearchButKeepsLikedLibraryDestination() async throws {
+        mockLibrary()
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 1 }
+        vc.debugSetSearchText("album")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 2 }
+
+        vc.handlePopoverClosed()
+        #expect(!vc.debugIsSearching)
+        #expect(vc.debugSearchFieldText.isEmpty)
+        #expect(vc.debugRowCount == 0)
+        #expect(vc.debugLibraryDestination == .liked)
+
+        vc.handlePopoverWillShow()
+        #expect(!vc.debugIsSearching)
+        #expect(vc.debugSearchFieldText.isEmpty)
+        #expect(vc.debugLibraryDestination == .liked)
+        #expect(vc.debugRowCount == 1)
+        vc.clearLibraryCache()
+        #expect(vc.debugLibraryDestination == .playlists)
+    }
+
+    @Test func closingPopoverDuringSearchPreservesPlaylistDetail() async throws {
+        mockLibrary()
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.handlePopoverWillShow()
+        vc.debugEnterPlaylist(SpotifyPlaylist(id: "p", name: "Mix", uri: "spotify:playlist:p", images: nil, tracks: nil))
+        try await waitUntil { vc.debugRowCount == 2 }
+        vc.debugSetSearchText("album")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 2 }
+
+        vc.handlePopoverClosed()
+        #expect(!vc.debugIsSearching)
+        #expect(vc.debugSearchFieldText.isEmpty)
+        #expect(vc.debugRowCount == 0)
+        #expect(vc.debugIsInPlaylistDetail)
+
+        vc.handlePopoverWillShow()
+        #expect(vc.debugIsInPlaylistDetail)
+        #expect(vc.debugLibraryDestination == .playlists)
+        try await waitUntil { vc.debugRowCount == 2 }
+        #expect(!vc.debugIsSearching)
+        #expect(vc.debugSearchFieldText.isEmpty)
+    }
+
+    @Test func queueRefreshesOnTrackChangeWithoutClearingRowsUntilNewDataArrives() async throws {
+        let queueCalls = PopoverTestCounter()
+        let gate = DispatchSemaphore(value: 0)
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/me/player/queue" {
+                let call = queueCalls.increment()
+                if call == 1 {
+                    return (response, Data(#"{"queue":[{"id":"q1","uri":"spotify:track:q1","name":"First","duration_ms":1000}]}"#.utf8))
+                }
+                _ = gate.wait(timeout: .now() + 5)
+                return (response, Data(#"{"queue":[{"id":"q2","uri":"spotify:track:q2","name":"Second","duration_ms":1000},{"id":"q1","uri":"spotify:track:q1","name":"First","duration_ms":1000}]}"#.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            gate.signal()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .queue)
+        try await waitUntil { vc.debugSnapshotCount == 1 }
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:q1"])
+
+        let first = EngineTrack(uri: "spotify:track:n1", title: "Now", artist: "", album: "",
+                                artworkURL: "", durationMs: 1000)
+        vc.setNowPlayingTrack(first)
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:q1"])
+        try await waitUntil { queueCalls.count == 2 }
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:q1"])
+
+        gate.signal()
+        try await waitUntil { vc.debugRowTrackURIs().count == 2 }
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:q2", "spotify:track:q1"])
+
+        vc.setNowPlayingTrack(first)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(queueCalls.count == 2)
+    }
+
+    @Test func refreshQueueIfVisibleOnlyReloadsVisibleQueueDestination() async throws {
+        let queueCalls = PopoverTestCounter()
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/me/player/queue" {
+                _ = queueCalls.increment()
+                return (response, Data(#"{"queue":[{"id":"q1","uri":"spotify:track:q1","name":"First","duration_ms":1000}]}"#.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.switchLibrary(to: .queue)
+        try await waitUntil { vc.debugSnapshotCount == 1 }
+        #expect(queueCalls.count == 1)
+
+        vc.refreshQueueIfVisible()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(queueCalls.count == 1)
+
+        vc.handlePopoverWillShow()
+        vc.refreshQueueIfVisible()
+        try await waitUntil { queueCalls.count == 2 }
+        try await waitUntil { !vc.debugSnapshotTaskActive }
+        #expect(queueCalls.count == 2)
+
+        vc.debugSetSearchText("album")
+        #expect(vc.debugIsSearching)
+        vc.refreshQueueIfVisible()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(queueCalls.count == 2)
+
+        vc.debugSetSearchText("")
+        vc.switchLibrary(to: .liked)
+        vc.refreshQueueIfVisible()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(queueCalls.count == 2)
+    }
+
+    @Test func libraryMenuAdvertisesCommandNumberShortcuts() {
+        PopoverMockURLProtocol.reset { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        let menu = vc.debugLibraryMenu()
+        #expect(menu.items.map(\.title) == ["Playlists", "Liked Songs", "Up Next", "Recently Played"])
+        for (index, item) in menu.items.enumerated() {
+            #expect(item.keyEquivalent == String(index + 1))
+            #expect(item.keyEquivalentModifierMask.contains(.command))
+            #expect(item.tag == index)
+        }
+    }
+
+    @Test func contextMenuLikedStateUpdatesImmediatelyAndClearsOnSignOut() async throws {
+        let trackOne = #"{"id":"t1","uri":"spotify:track:t1","name":"One","duration_ms":1000}"#
+        let trackTwo = #"{"id":"t2","uri":"spotify:track:t2","name":"Two","duration_ms":1000}"#
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/me/tracks":
+                return (response, Data(#"{"items":[{"track":\#(trackOne)}],"next":null}"#.utf8))
+            case "/v1/me/player/queue":
+                return (response, Data(#"{"queue":[\#(trackOne),\#(trackTwo)]}"#.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        var callbackLog: [String] = []
+        let (vc, session) = makeController(configure: { actions in
+            actions.onLikeTrack = { callbackLog.append("like:" + $0.uri) }
+            actions.onUnlikeTrack = { callbackLog.append("unlike:" + $0.uri) }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 1 }
+        #expect(vc.debugKnownSavedTrackURIs == ["spotify:track:t1"])
+        #expect(vc.debugKnownUnsavedTrackURIs.isEmpty)
+
+        vc.switchLibrary(to: .queue)
+        try await waitUntil { vc.debugRowCount == 2 }
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:t1", "spotify:track:t2"])
+        #expect(vc.debugMenu(for: 0).item(at: 2)?.title == "Remove from Liked Songs")
+        #expect(vc.debugMenu(for: 1).item(at: 2)?.title == "Like Song")
+
+        vc.debugMenu(for: 0).performActionForItem(at: 2)
+        #expect(callbackLog == ["unlike:spotify:track:t1"])
+        #expect(vc.debugKnownUnsavedTrackURIs.contains("spotify:track:t1"))
+        #expect(!vc.debugKnownSavedTrackURIs.contains("spotify:track:t1"))
+        #expect(vc.debugMenu(for: 0).item(at: 2)?.title == "Like Song")
+
+        vc.debugMenu(for: 1).performActionForItem(at: 2)
+        #expect(callbackLog == ["unlike:spotify:track:t1", "like:spotify:track:t2"])
+        #expect(vc.debugKnownSavedTrackURIs.contains("spotify:track:t2"))
+        #expect(vc.debugMenu(for: 1).item(at: 2)?.title == "Remove from Liked Songs")
+
+        vc.setNowPlayingTrack(EngineTrack(uri: "spotify:track:t1", title: "One", artist: "", album: "",
+                                          artworkURL: "", durationMs: 1000))
+        vc.setLiked(false)
+        #expect(vc.debugKnownUnsavedTrackURIs.contains("spotify:track:t1"))
+        #expect(vc.debugMenu(for: 0).item(at: 2)?.title == "Like Song")
+        vc.setLiked(true)
+        #expect(vc.debugKnownSavedTrackURIs.contains("spotify:track:t1"))
+        #expect(vc.debugMenu(for: 0).item(at: 2)?.title == "Remove from Liked Songs")
+
+        vc.clearLibraryCache()
+        #expect(vc.debugKnownSavedTrackURIs.isEmpty)
+        #expect(vc.debugKnownUnsavedTrackURIs.isEmpty)
+        #expect(vc.debugLibraryDestination == .playlists)
     }
 }

@@ -488,4 +488,73 @@ private func makeMockSession() -> URLSession {
         #expect(items["type"] == "track,album,artist")
         #expect(items["limit"] == "10")
     }
+
+    @Test func spotifyErrorDescriptionPrefersJSONErrorMessage() {
+        let notFound = SpotifyAPIError.httpError(
+            status: 404,
+            body: #"{"error":{"status":404,"message":"No active device found"}}"#
+        )
+        #expect(notFound.localizedDescription ==
+                "Spotify request failed (HTTP 404): No active device found")
+        #expect(!notFound.localizedDescription.contains("{"))
+
+        let forbidden = SpotifyAPIError.httpError(
+            status: 403,
+            body: #"{"error":{"status":403,"message":"Player command failed: Premium required"}}"#
+        )
+        #expect(forbidden.localizedDescription ==
+                "Spotify rejected this request (HTTP 403). Playback requires Spotify Premium, or this action is not permitted. Player command failed: Premium required")
+        #expect(!forbidden.localizedDescription.contains("{"))
+
+        let blankMessage = SpotifyAPIError.httpError(
+            status: 400,
+            body: #"{"error":{"status":400,"message":"   "}}"#
+        )
+        #expect(blankMessage.localizedDescription ==
+                #"Spotify request failed (HTTP 400): {"error":{"status":400,"message":"   "}}"#)
+    }
+
+    @Test func spotifyErrorDescriptionFallsBackToTrimmedBodyForNonJSON() {
+        let plain = SpotifyAPIError.httpError(status: 500, body: "  gateway timeout \n")
+        #expect(plain.localizedDescription == "Spotify request failed (HTTP 500): gateway timeout")
+
+        let jsonWithoutMessage = SpotifyAPIError.httpError(
+            status: 502,
+            body: #"{"error":"bad_gateway"}"#
+        )
+        #expect(jsonWithoutMessage.localizedDescription ==
+                #"Spotify request failed (HTTP 502): {"error":"bad_gateway"}"#)
+
+        let empty = SpotifyAPIError.httpError(status: 503, body: "   \n")
+        #expect(empty.localizedDescription == "Spotify request failed (HTTP 503).")
+    }
+
+    @Test func httpErrorResponseSurfacesFriendlyMessage() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { request in
+            let url = request.url!
+            return (
+                mockResponse(url: url, status: 404),
+                Data(#"{"error":{"status":404,"message":"No active device found"}}"#.utf8)
+            )
+        }
+        defer { MockURLProtocol.reset() }
+
+        do {
+            try await client.addToQueue(uri: "spotify:track:t")
+            Issue.record("Expected httpError")
+        } catch let error as SpotifyAPIError {
+            #expect(error.localizedDescription ==
+                    "Spotify request failed (HTTP 404): No active device found")
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
 }

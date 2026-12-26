@@ -16,13 +16,31 @@ enum SpotifyAPIError: LocalizedError, Equatable {
         case .unauthorized:
             return "Spotify authorization expired. Please sign in again."
         case .httpError(let status, let body):
+            let detail = Self.friendlyErrorDetail(from: body)
             if status == 403 {
-                return "Spotify rejected this request (HTTP 403). Playback requires Spotify Premium, or this action is not permitted. \(body)"
+                let base = "Spotify rejected this request (HTTP 403). Playback requires Spotify Premium, or this action is not permitted."
+                return detail.isEmpty ? base : "\(base) \(detail)"
             }
-            return "Spotify request failed (HTTP \(status)): \(body)"
+            return detail.isEmpty
+                ? "Spotify request failed (HTTP \(status))."
+                : "Spotify request failed (HTTP \(status)): \(detail)"
         case .rateLimited:
             return "Spotify rate limit reached. Please try again shortly."
         }
+    }
+
+    /// Extracts Spotify's human-readable `error.message` from JSON error payloads.
+    /// Falls back to the trimmed raw body when the body is not a Spotify JSON error.
+    static func friendlyErrorDetail(from body: String) -> String {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let error = json["error"] as? [String: Any],
+              let message = error["message"] as? String else {
+            return trimmed
+        }
+        let cleaned = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? trimmed : cleaned
     }
 }
 

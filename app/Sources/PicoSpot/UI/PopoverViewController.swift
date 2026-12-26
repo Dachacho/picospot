@@ -149,6 +149,8 @@ final class PopoverViewController: NSViewController {
     private var likedNextOffset: Int? = 0
     private var likedLoaded = false
     private var likedLoading = false
+    private var knownSavedTrackURIs: Set<String> = []
+    private var knownUnsavedTrackURIs: Set<String> = []
 
     private struct TrackedDataTask {
         let id: UUID
@@ -632,15 +634,20 @@ final class PopoverViewController: NSViewController {
 
     // MARK: Library selector
 
-    private func showLibraryMenu() {
+    private func makeLibraryMenu() -> NSMenu {
         let menu = NSMenu()
         for (index, destination) in LibraryDestination.allCases.enumerated() {
-            let item = menu.addItem(withTitle: destination.title, action: #selector(selectDestination(_:)), keyEquivalent: "")
+            let item = menu.addItem(withTitle: destination.title, action: #selector(selectDestination(_:)), keyEquivalent: String(index + 1))
             item.target = self
             item.tag = index
+            item.keyEquivalentModifierMask = [.command]
             item.state = destination == libraryDestination ? .on : .off
         }
+        return menu
+    }
 
+    private func showLibraryMenu() {
+        let menu = makeLibraryMenu()
         let anchor = NSPoint(x: 0, y: libraryButton.bounds.height + 4)
         menu.popUp(positioning: nil, at: anchor, in: libraryButton)
     }
@@ -698,7 +705,7 @@ final class PopoverViewController: NSViewController {
         invalidateProgressTimer()
         removeKeyMonitor()
         setActionsOpen(false)
-        resetBrowsingTasks(keepLocation: !isSearching)
+        resetBrowsingTasks(keepLocation: true)
         artworkCache.purgeKeepingOnlyNowPlaying(artworkURL: currentArtworkURL)
     }
 
@@ -764,11 +771,14 @@ final class PopoverViewController: NSViewController {
         likedNextOffset = 0
         likedLoaded = false
         likedLoading = false
+        knownSavedTrackURIs.removeAll()
+        knownUnsavedTrackURIs.removeAll()
     }
 
     // MARK: Engine state updates
 
     func setNowPlayingTrack(_ track: EngineTrack?) {
+        let previousTrackURI = currentTrack?.uri
         currentTrack = track
         currentArtworkURL = track.flatMap { URL(string: $0.artworkURL) }
         currentPositionMs = 0
@@ -781,6 +791,9 @@ final class PopoverViewController: NSViewController {
         nowPlaying.setLiked(false)
         syncActionsPanel()
         reloadVisibleRowsPreservingSelection()
+        if track?.uri != previousTrackURI {
+            refreshQueueIfVisible()
+        }
     }
 
     func setNowPlayingArtwork(_ image: NSImage?) {
@@ -820,10 +833,43 @@ final class PopoverViewController: NSViewController {
 
     func setLiked(_ isLiked: Bool) {
         liked = isLiked
+        if let uri = currentTrack?.uri {
+            recordLikedState(uri: uri, saved: isLiked)
+        }
         nowPlaying.setLiked(isLiked)
         if isActionsOpen {
             syncActionsPanel()
         }
+    }
+
+    private func recordLikedState(uri: String, saved: Bool) {
+        guard !uri.isEmpty else { return }
+        if saved {
+            knownSavedTrackURIs.insert(uri)
+            knownUnsavedTrackURIs.remove(uri)
+        } else {
+            knownUnsavedTrackURIs.insert(uri)
+            knownSavedTrackURIs.remove(uri)
+        }
+    }
+
+    private func isTrackSaved(_ track: SpotifyTrack) -> Bool {
+        let uri = track.uri
+        if knownSavedTrackURIs.contains(uri) { return true }
+        if knownUnsavedTrackURIs.contains(uri) { return false }
+        if currentTrack?.uri == uri { return liked }
+        return likedTracks.contains { $0.uri == uri }
+    }
+
+    func refreshQueueIfVisible() {
+        guard isPopoverVisible,
+              !isSearching,
+              albumDetail == nil,
+              artistDetail == nil,
+              libraryDestination == .queue else { return }
+        snapshotTask?.cancel()
+        snapshotTask = nil
+        loadSnapshot()
     }
 
     func setShuffleRepeat(shuffle: Bool, repeatMode: RepeatMode) {
@@ -1064,6 +1110,9 @@ final class PopoverViewController: NSViewController {
                 let page = try await self.api.likedSongs(offset: offset)
                 guard self.dataEpoch == epoch, self.likedRevision == revision else { return }
                 let tracks = page.itemList.compactMap(\.track)
+                for track in tracks {
+                    self.recordLikedState(uri: track.uri, saved: true)
+                }
                 if reset {
                     self.likedTracks = tracks
                 } else {
@@ -1560,6 +1609,7 @@ final class PopoverViewController: NSViewController {
     private func selectedFirstIfNeeded() {
         if let first = firstSelectableRow() {
             tableView.selectRowIndexes(IndexSet(integer: first), byExtendingSelection: false)
+            tableView.scrollRowToVisible(0)
         } else {
             tableView.deselectAll(nil)
         }
@@ -1718,6 +1768,35 @@ final class PopoverViewController: NSViewController {
         enterArtist(artist)
     }
 
+    func debugEnterAlbum(_ album: SpotifyAlbum) {
+        enterAlbum(album)
+    }
+
+    func debugRowTrackURIs() -> [String] {
+        rows.compactMap { row in
+            if case .track(let track, _, _) = row { return track.uri }
+            return nil
+        }
+    }
+
+    var debugSearchFieldText: String { searchField.stringValue }
+    var debugSearchHasFocus: Bool {
+        searchField.currentEditor() != nil || view.window?.firstResponder === searchField
+    }
+    var debugKnownSavedTrackURIs: Set<String> { knownSavedTrackURIs }
+    var debugKnownUnsavedTrackURIs: Set<String> { knownUnsavedTrackURIs }
+    var debugScrollOriginY: CGFloat { scrollView.contentView.bounds.origin.y }
+    var debugSnapshotTaskActive: Bool { snapshotTask != nil }
+
+    func debugScrollTo(y: CGFloat) {
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: y))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    func debugLibraryMenu() -> NSMenu {
+        makeLibraryMenu()
+    }
+
     @discardableResult
     func debugHandleKeyDown(_ event: NSEvent) -> NSEvent? {
         handleKeyDown(event)
@@ -1794,7 +1873,8 @@ final class PopoverViewController: NSViewController {
 
         switch event.keyCode {
         case 49: // Space
-            if searchField.currentEditor() != nil || view.window?.firstResponder === searchField {
+            let isEditingSearch = searchField.currentEditor() != nil || view.window?.firstResponder === searchField
+            if isEditingSearch && !searchField.stringValue.isEmpty {
                 return event
             }
             actions.onPlayPause()
@@ -1857,11 +1937,16 @@ extension PopoverViewController: NSMenuDelegate {
         case .track(let track, _, _):
             add("Play") { $0.playRow(row) }
             add("Add to Queue") { $0.actions.onAddToQueue(track) }
-            let saved = currentTrack?.uri == track.uri ? liked : likedTracks.contains { $0.uri == track.uri }
-            if saved {
-                add("Remove from Liked Songs") { $0.actions.onUnlikeTrack(track) }
+            if isTrackSaved(track) {
+                add("Remove from Liked Songs") { controller in
+                    controller.recordLikedState(uri: track.uri, saved: false)
+                    controller.actions.onUnlikeTrack(track)
+                }
             } else {
-                add("Like Song") { $0.actions.onLikeTrack(track) }
+                add("Like Song") { controller in
+                    controller.recordLikedState(uri: track.uri, saved: true)
+                    controller.actions.onLikeTrack(track)
+                }
             }
             url = track.spotifyWebURL
         case .album(let album):
