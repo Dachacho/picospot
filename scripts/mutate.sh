@@ -116,6 +116,42 @@ MUTANTS = [
         "        if let positionMs {\n            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)",
         "        currentPositionMs = positionMs ?? 0\n        if let positionMs {\n            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)",
     ),
+    (
+        "WebAPI: drop playlist from search types",
+        "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
+        'URLQueryItem(name: "type", value: "track,album,artist,playlist")',
+        'URLQueryItem(name: "type", value: "track,album,artist")',
+    ),
+    (
+        "WebAPI: dump raw JSON instead of friendly error.message",
+        "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
+        "let detail = Self.friendlyErrorDetail(from: body)",
+        "let detail = body",
+    ),
+    (
+        "Popover: regress Spacebar play/pause when search is empty",
+        "Sources/PicoSpot/UI/PopoverViewController.swift",
+        "if isEditingSearch && !searchField.stringValue.isEmpty {",
+        "if isEditingSearch {",
+    ),
+    (
+        "Popover: drop library location preservation on popover close during search",
+        "Sources/PicoSpot/UI/PopoverViewController.swift",
+        "resetBrowsingTasks(keepLocation: true)",
+        "resetBrowsingTasks(keepLocation: !isSearching)",
+    ),
+    (
+        "Popover: drop scroll-to-top reset when selecting first row",
+        "Sources/PicoSpot/UI/PopoverViewController.swift",
+        "tableView.scrollRowToVisible(0)",
+        "// MUTATED: skip scroll reset",
+    ),
+    (
+        "Popover: skip optimistic loading state on track activation",
+        "Sources/PicoSpot/UI/PopoverViewController.swift",
+        "nowPlaying.setPlaybackState(.loading)",
+        "// MUTATED: skip optimistic loading",
+    ),
 ]
 
 killed = 0
