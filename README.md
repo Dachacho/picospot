@@ -16,6 +16,22 @@ Pure **AppKit (Swift)** frontend + headless **Spotify Soloist** audio engine dri
 | **Cold Start to Menu Bar** | 2 – 5 s | **< 100 ms** |
 | **Release `.app` Size** | ~300+ MB | **10 – 18 MB** |
 
+## Alpha 0.0.1 Quickstart
+
+1. **Install the Spotify Soloist binary.** Download a Soloist build for macOS and make it executable, then place it at `~/Library/Application Support/PicoSpot/bin/soloist` (recommended), or install it via Homebrew so it is available as `/opt/homebrew/bin/soloist` or `/usr/local/bin/soloist`:
+   ```bash
+   mkdir -p "$HOME/Library/Application Support/PicoSpot/bin"
+   cp /path/to/soloist "$HOME/Library/Application Support/PicoSpot/bin/soloist"
+   chmod +x "$HOME/Library/Application Support/PicoSpot/bin/soloist"
+   ```
+2. **Build and mount the app.** Build with `./scripts/build.sh release`, then copy `dist/PicoSpot.app` to `/Applications`. Alpha builds are ad-hoc signed, so bypass Gatekeeper quarantine after copying:
+   ```bash
+   xattr -cr /Applications/PicoSpot.app
+   open /Applications/PicoSpot.app
+   ```
+3. **Configure Spotify Developer credentials and Soloist API key.** In the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), create an app with Redirect URI `http://127.0.0.1:8898/login`, then enter its **Client ID** and a **Soloist API Key** in PicoSpot's first-launch setup form and click **Sign in with Spotify**. A Premium account is required.
+4. **Shortcuts.** Use `⌘⇧Space` from anywhere to toggle the popover / focus setup, `⌘K` to toggle Actions, `↑` / `↓` to move selection, `Return` to activate, `Esc` to dismiss Actions / clear search / go back / close, and `←` to go back from playlist detail. Right-click (or Control-click) the menu bar icon for playback controls, Launch at Login, engine status, reconnect, diagnostics, and sign-out.
+
 ## Prerequisites (macOS Apple Silicon / macOS 15+)
 
 - **Spotify Premium** account (required by Spotify Soloist and Spotify's 2026 Personal Tier API).
