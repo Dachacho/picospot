@@ -9,12 +9,23 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var handler: Handler?
     nonisolated(unsafe) private static var recordedRequests: [URLRequest] = []
+    nonisolated(unsafe) private static var heldPath: String?
+    nonisolated(unsafe) private static var holdGate: DispatchSemaphore?
 
     static func reset(handler: Handler? = nil) {
         lock.lock()
         defer { lock.unlock() }
         self.handler = handler
         self.recordedRequests = []
+        self.heldPath = nil
+        self.holdGate = nil
+    }
+
+    static func hold(path: String, until gate: DispatchSemaphore) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.heldPath = path
+        self.holdGate = gate
     }
 
     static var requests: [URLRequest] {
@@ -52,18 +63,32 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         Self.lock.lock()
         Self.recordedRequests.append(recorded)
         let current = Self.handler
+        let gate = recorded.url?.path == Self.heldPath ? Self.holdGate : nil
         Self.lock.unlock()
         guard let current else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
+        if let gate {
+            let captured = recorded
+            DispatchQueue.global().async { [weak self] in
+                gate.wait()
+                self?.deliver(captured, using: current)
+            }
+        } else {
+            deliver(recorded, using: current)
+        }
+    }
+
+    private func deliver(_ recorded: URLRequest, using current: @escaping Handler) {
+        guard let client else { return }
         do {
             let (resp, data) = try current(recorded)
-            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
-            client?.urlProtocolDidFinishLoading(self)
+            client.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client.urlProtocol(self, didLoad: data)
+            client.urlProtocolDidFinishLoading(self)
         } catch {
-            client?.urlProtocol(self, didFailWithError: error)
+            client.urlProtocol(self, didFailWithError: error)
         }
     }
 
@@ -107,7 +132,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         let cache = ArtworkCache(session: session)
         var actions = PopoverActions(
             onSignIn: { _, _ in },
-            onPlayTrack: { _, _, _ in },
+            onPlayTrack: { _, _, _, _ in },
             onPlayContext: { _ in },
             onPlayPause: {},
             onPrevious: {},
@@ -321,10 +346,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(!vc.debugIsStatusHidden)
 
         // Wait for async empty `/items` response to finish.
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline && vc.debugStatusText == "Loading tracks…" {
-            try await Task.sleep(for: .milliseconds(25))
-        }
+        try await waitUntil { vc.debugStatusText != "Loading tracks…" }
         #expect(vc.debugStatusText == "No tracks in this playlist")
         #expect(!vc.debugIsStatusHidden)
 
@@ -366,9 +388,12 @@ private final class PopoverTestCounter: @unchecked Sendable {
     }
 
     private func waitUntil(_ ready: () -> Bool) async throws {
+        if ready() { return }
         let deadline = Date().addingTimeInterval(2)
         while !ready(), Date() < deadline {
-            try await Task.sleep(for: .milliseconds(10))
+            await Task.yield()
+            if ready() { break }
+            try await Task.sleep(for: .milliseconds(1))
         }
         try #require(ready())
     }
@@ -429,8 +454,8 @@ private final class PopoverTestCounter: @unchecked Sendable {
         mockLibrary()
         var actions: [String] = []
         let (vc, session) = makeController(configure: { callbacks in
-            callbacks.onLikeTrack = { actions.append("like " + $0.uri) }
-            callbacks.onUnlikeTrack = { actions.append("unlike " + $0.uri) }
+            callbacks.onLikeTrack = { track, _ in actions.append("like " + track.uri) }
+            callbacks.onUnlikeTrack = { track, _ in actions.append("unlike " + track.uri) }
             callbacks.onAddToQueue = { actions.append("queue " + $0.uri) }
         })
         defer {
@@ -481,7 +506,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         mockLibrary()
         var played: [String] = []
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { track, contextURI, _ in played = [track.uri, contextURI ?? ""] }
+            actions.onPlayTrack = { track, contextURI, _, _ in played = [track.uri, contextURI ?? ""] }
         })
         defer {
             vc.handlePopoverClosed()
@@ -587,7 +612,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
 
         var played: (SpotifyTrack, String?, [String]?)?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { played = ($0, $1, $2) }
+            actions.onPlayTrack = { track, contextURI, uris, _ in played = (track, contextURI, uris) }
         })
         defer {
             vc.handlePopoverClosed()
@@ -619,7 +644,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         mockLibrary()
         var played: (SpotifyTrack, String?, [String]?)?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { played = ($0, $1, $2) }
+            actions.onPlayTrack = { track, contextURI, uris, _ in played = (track, contextURI, uris) }
         })
         defer {
             vc.handlePopoverClosed()
@@ -658,7 +683,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         try await waitUntil { vc.debugBannerText.isEmpty }
         vc.showInfo("Added to queue", autoDismissSeconds: 0.02)
         vc.showError("Failed")
-        try await Task.sleep(for: .milliseconds(60))
+        try await Task.sleep(for: .milliseconds(35))
         #expect(vc.debugBannerIsError)
         #expect(vc.debugBannerText == "Failed")
     }
@@ -721,7 +746,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         }
         var played: (SpotifyTrack, String?, [String]?)?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { played = ($0, $1, $2) }
+            actions.onPlayTrack = { track, contextURI, uris, _ in played = (track, contextURI, uris) }
         })
         defer {
             vc.handlePopoverClosed()
@@ -1010,7 +1035,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(vc.debugRowTrackURIs() == ["spotify:track:q2", "spotify:track:q1"])
 
         vc.setNowPlayingTrack(first)
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(15))
         #expect(queueCalls.count == 2)
     }
 
@@ -1036,7 +1061,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(queueCalls.count == 1)
 
         vc.refreshQueueIfVisible()
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(15))
         #expect(queueCalls.count == 1)
 
         vc.handlePopoverWillShow()
@@ -1048,13 +1073,13 @@ private final class PopoverTestCounter: @unchecked Sendable {
         vc.debugSetSearchText("album")
         #expect(vc.debugIsSearching)
         vc.refreshQueueIfVisible()
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(15))
         #expect(queueCalls.count == 2)
 
         vc.debugSetSearchText("")
         vc.switchLibrary(to: .liked)
         vc.refreshQueueIfVisible()
-        try await Task.sleep(for: .milliseconds(50))
+        try await Task.sleep(for: .milliseconds(15))
         #expect(queueCalls.count == 2)
     }
 
@@ -1095,8 +1120,8 @@ private final class PopoverTestCounter: @unchecked Sendable {
         }
         var callbackLog: [String] = []
         let (vc, session) = makeController(configure: { actions in
-            actions.onLikeTrack = { callbackLog.append("like:" + $0.uri) }
-            actions.onUnlikeTrack = { callbackLog.append("unlike:" + $0.uri) }
+            actions.onLikeTrack = { track, _ in callbackLog.append("like:" + track.uri) }
+            actions.onUnlikeTrack = { track, _ in callbackLog.append("unlike:" + track.uri) }
         })
         defer {
             vc.handlePopoverClosed()
@@ -1139,6 +1164,40 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(vc.debugKnownSavedTrackURIs.isEmpty)
         #expect(vc.debugKnownUnsavedTrackURIs.isEmpty)
         #expect(vc.debugLibraryDestination == .playlists)
+    }
+
+    @Test func failedLikeActionOnNonCurrentTrackRollsBackOptimisticState() async throws {
+        let trackTwo = #"{"id":"t2","uri":"spotify:track:t2","name":"Two","duration_ms":1000}"#
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/me/player/queue" {
+                return (response, Data(#"{"queue":[\#(trackTwo)]}"#.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        var likeCalls: [String] = []
+        let (vc, session) = makeController(configure: { actions in
+            actions.onLikeTrack = { track, completion in
+                likeCalls.append(track.uri)
+                completion(false)
+            }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.switchLibrary(to: .queue)
+        try await waitUntil { vc.debugRowCount == 1 }
+        #expect(vc.debugMenu(for: 0).item(at: 2)?.title == "Like Song")
+
+        vc.debugMenu(for: 0).performActionForItem(at: 2)
+        #expect(likeCalls == ["spotify:track:t2"])
+        #expect(!vc.debugKnownSavedTrackURIs.contains("spotify:track:t2"))
+        #expect(vc.debugKnownUnsavedTrackURIs.contains("spotify:track:t2"))
+        #expect(vc.debugMenu(for: 0).item(at: 2)?.title == "Like Song")
     }
 
     // MARK: Pass 2 — visible Shuffle/Repeat
@@ -1300,6 +1359,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(menu.item(at: 0)?.isEnabled == true)
         #expect(menu.item(at: 2)?.isEnabled == false)
 
+        vc.handlePopoverWillShow()
         menu.performActionForItem(at: 0)
         try await waitUntil { vc.debugBannerText == "Switched to Desk" }
         #expect(!vc.debugBannerIsError)
@@ -1311,6 +1371,60 @@ private final class PopoverTestCounter: @unchecked Sendable {
         let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(json["device_ids"] as? [String] == ["d1"])
         #expect(json["play"] as? Bool == true)
+    }
+
+    @Test func deviceTransferWhilePopoverClosedDoesNotShowBanner() async throws {
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/v1/me/player/devices"):
+                let body = #"{"devices":[{"id":"d1","is_active":false,"name":"Desk","type":"Computer"}]}"#
+                return (response, Data(body.utf8))
+            case ("PUT", "/v1/me/player"):
+                let created = HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil)!
+                return (created, Data())
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        let successMenu = try #require(await vc.debugFetchDeviceMenu())
+        successMenu.performActionForItem(at: 0)
+        try await waitUntil {
+            PopoverMockURLProtocol.requests.contains { $0.httpMethod == "PUT" && $0.url?.path == "/v1/me/player" }
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        #expect(vc.debugBannerText.isEmpty)
+
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/v1/me/player/devices"):
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = #"{"devices":[{"id":"d1","is_active":false,"name":"Desk","type":"Computer"}]}"#
+                return (response, Data(body.utf8))
+            case ("PUT", "/v1/me/player"):
+                let response = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (response, Data(#"{"error":{"status":500,"message":"Transfer failed"}}"#.utf8))
+            default:
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        let failureMenu = try #require(await vc.debugFetchDeviceMenu())
+        failureMenu.performActionForItem(at: 0)
+        try await waitUntil {
+            PopoverMockURLProtocol.requests.contains { $0.httpMethod == "PUT" && $0.url?.path == "/v1/me/player" }
+        }
+        try await Task.sleep(for: .milliseconds(15))
+        #expect(vc.debugBannerText.isEmpty)
     }
 
     @Test func deviceMenuShowsEmptyItemAndSurfacesFetchFailure() async throws {
@@ -1396,7 +1510,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         try await waitUntil {
             PopoverMockURLProtocol.requests.contains { $0.url?.path == "/v1/albums/al1/tracks" }
         }
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(10))
     }
 
     @Test func nowPlayingArtistLabelIsClickableOnlyWithArtistTrack() {
@@ -1475,7 +1589,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         try await waitUntil {
             PopoverMockURLProtocol.requests.contains { $0.url?.path == "/v1/artists/ar-exact/albums" }
         }
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(10))
 
         let searchRequests = PopoverMockURLProtocol.requests.filter { $0.url?.path == "/v1/search" }
         let lastSearch = try #require(searchRequests.last)
@@ -1644,13 +1758,18 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(vc.debugRowTrailingText(at: 7) == "2019 · Album")
 
         vc.debugLoadMoreForCurrentViewIfNeeded(row: 7)
-        try await Task.sleep(for: .milliseconds(80))
+        try await Task.sleep(for: .milliseconds(15))
         let albumRequests = PopoverMockURLProtocol.requests.filter { $0.url?.path == "/v1/artists/ar1/albums" }
         let offsets = albumRequests.map { request in
             URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "offset" })?.value ?? ""
         }
+        let limits = albumRequests.map { request in
+            URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "limit" })?.value ?? ""
+        }
         #expect(offsets == ["0", "2"])
+        #expect(limits == ["10", "10"])
     }
 
     // MARK: Pass 2 — Optimistic playback feedback
@@ -1678,6 +1797,84 @@ private final class PopoverTestCounter: @unchecked Sendable {
 
         vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
         #expect(vc.debugNowPlayingPlaybackState == .loading)
+    }
+
+    @Test func failedTrackActivationRestoresPreviousPlaybackState() async throws {
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/me/tracks" {
+                let body = #"{"items":[{"track":{"id":"t","uri":"spotify:track:t","name":"Track","duration_ms":1000}}],"next":null}"#
+                return (response, Data(body.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        var failPlayback: (() -> Void)?
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { _, _, _, onFailure in failPlayback = onFailure }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 1 }
+        vc.setPlaybackState(.paused, positionMs: 0, durationMs: 1000)
+        #expect(vc.debugNowPlayingPlaybackState == .paused)
+
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+        #expect(vc.debugNowPlayingPlaybackState == .loading)
+
+        let failure = try #require(failPlayback)
+        failure()
+        #expect(vc.debugNowPlayingPlaybackState == .paused)
+    }
+
+    @Test func slowLikedSongsDoesNotOverwritePlaylistOpenedFromSearch() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/me/tracks":
+                let body = #"{"items":[{"track":{"id":"l1","uri":"spotify:track:l1","name":"Liked One","duration_ms":1000}}],"next":null}"#
+                return (response, Data(body.utf8))
+            case "/v1/search":
+                let body = #"{"playlists":{"items":[{"id":"pl9","name":"Search Mix","items":{"total":1}}]}}"#
+                return (response, Data(body.utf8))
+            case "/v1/playlists/pl9/items":
+                let body = #"{"items":[{"item":{"id":"p1","uri":"spotify:track:p1","name":"Playlist Track","duration_ms":1000}}],"next":null}"#
+                return (response, Data(body.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        PopoverMockURLProtocol.hold(path: "/v1/me/tracks", until: gate)
+        let (vc, session) = makeController()
+        defer {
+            gate.signal()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.switchLibrary(to: .liked)
+        try await waitUntil {
+            PopoverMockURLProtocol.requests.contains { $0.url?.path == "/v1/me/tracks" }
+        }
+        vc.debugSetSearchText("mix")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 2 }
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+        try await waitUntil {
+            vc.debugIsInPlaylistDetail && vc.debugRowTrackURIs() == ["spotify:track:p1"]
+        }
+
+        gate.signal()
+        try await waitUntil { vc.debugKnownSavedTrackURIs.contains("spotify:track:l1") }
+        #expect(vc.debugIsInPlaylistDetail)
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:p1"])
     }
 
     @Test func playlistOpenedFromSearchWorksWhenUnderlyingLibraryIsLikedSongs() async throws {

@@ -134,8 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onSignIn: { [weak self] clientID, soloistKey in
                 self?.beginSignIn(clientID: clientID, soloistAPIKey: soloistKey)
             },
-            onPlayTrack: { [weak self] track, contextURI, uris in
-                self?.playTrack(track, contextURI: contextURI, uris: uris)
+            onPlayTrack: { [weak self] track, contextURI, uris, onFailure in
+                self?.playTrack(track, contextURI: contextURI, uris: uris, onFailure: onFailure)
             },
             onPlayContext: { [weak self] uri in self?.playContext(uri) },
             onPlayPause: { [weak self] in self?.engine?.playPause() },
@@ -152,8 +152,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onSettings: { [weak self] in self?.statusBar.showMenu() },
             onSetSoloistKey: { [weak self] in self?.promptForSoloistAPIKey() },
             onAddToQueue: { [weak self] in self?.addToQueue($0) },
-            onLikeTrack: { [weak self] in self?.setSaved($0, saved: true) },
-            onUnlikeTrack: { [weak self] in self?.setSaved($0, saved: false) },
+            onLikeTrack: { [weak self] track, completion in
+                guard let self else { completion(false); return }
+                self.setSaved(track, saved: true, completion: completion)
+            },
+            onUnlikeTrack: { [weak self] track, completion in
+                guard let self else { completion(false); return }
+                self.setSaved(track, saved: false, completion: completion)
+            },
             onRequestClose: { [weak self] in self?.closePopover() }
         )
     }
@@ -433,7 +439,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: Playback Actions
 
-    private func playTrack(_ track: SpotifyTrack, contextURI: String?, uris: [String]?) {
+    private func playTrack(_ track: SpotifyTrack, contextURI: String?, uris: [String]?,
+                           onFailure: @escaping () -> Void) {
         let uri = track.uri
         if let deviceID, !deviceID.isEmpty, soloistLoggedIn {
             Task { [weak self] in
@@ -444,15 +451,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     } else if let uris, uris.count > 1 {
                         try await self.api.play(deviceID: deviceID, uris: uris)
                     } else {
-                        self.playDirectly(uri: uri)
+                        self.playDirectly(uri: uri, onFailure: onFailure)
                     }
                 } catch {
                     fputs("[PicoSpot] Web API play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
-                    self.playDirectly(uri: uri)
+                    self.playDirectly(uri: uri, onFailure: onFailure)
                 }
             }
         } else {
-            playDirectly(uri: uri)
+            playDirectly(uri: uri, onFailure: onFailure)
         }
     }
 
@@ -472,19 +479,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func playDirectly(uri: String) {
+    private func playDirectly(uri: String, onFailure: (() -> Void)? = nil) {
         guard let engine, engine.isConnected else {
             if engineNotice == nil { engineNotice = .needsKey }
             showEngineNotice()
+            onFailure?()
             return
         }
         guard soloistLoggedIn else {
             engineNotice = .pairing
             showEngineNotice()
+            onFailure?()
             return
         }
         if !engine.playURI(uri) {
             popoverVC.showError("Could not send playback command to Soloist.")
+            onFailure?()
         }
     }
 
@@ -531,12 +541,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setSaved(trackID: trackID, saved: !isLiked)
     }
 
-    private func setSaved(_ track: SpotifyTrack, saved: Bool) {
-        guard let id = track.id ?? track.trackIDFromURI else { return }
-        setSaved(trackID: id, saved: saved)
+    private func setSaved(_ track: SpotifyTrack, saved: Bool,
+                          completion: @escaping (Bool) -> Void) {
+        guard let id = track.id ?? track.trackIDFromURI else {
+            completion(false)
+            return
+        }
+        setSaved(trackID: id, saved: saved, completion: completion)
     }
 
-    private func setSaved(trackID: String, saved: Bool) {
+    private func setSaved(trackID: String, saved: Bool,
+                          completion: @escaping (Bool) -> Void = { _ in }) {
         let previous = isLiked
         let isCurrent = currentTrack?.trackID == trackID
         if isCurrent {
@@ -550,6 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 } else {
                     try await api.unlikeTrack(trackID: trackID)
                 }
+                completion(true)
                 guard let self, self.isSignedIn else { return }
                 self.popoverVC.invalidateLikedSongsCache()
                 if self.popover.isShown {
@@ -557,6 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                             autoDismissSeconds: 1.8)
                 }
             } catch {
+                completion(false)
                 guard let self, self.isSignedIn else { return }
                 if isCurrent, self.currentTrack?.trackID == trackID, self.isLiked == saved {
                     self.isLiked = previous

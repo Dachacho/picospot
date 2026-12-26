@@ -59,7 +59,7 @@ private final class IntegrationURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(API.recentlyPlayedURL(limit: -1)?.query == "limit=1")
         #expect(API.recentlyPlayedURL(limit: 51, before: "123")?.query == "limit=50&before=123")
         #expect(API.albumTracksURL(albumID: "a")?.query == "limit=50&offset=0")
-        #expect(API.artistAlbumsURL(artistID: "b")?.query == "include_groups=album,single&limit=20&offset=0")
+        #expect(API.artistAlbumsURL(artistID: "b")?.query == "include_groups=album,single&limit=10&offset=0")
         #expect(API.artistTopTracksURL(artistID: "b")?.path == "/v1/artists/b/top-tracks")
         #expect(API.queueURL()?.path == "/v1/me/player/queue")
         #expect(API.addToQueueURL(uri: "spotify:track:t")?.query == "uri=spotify:track:t")
@@ -96,7 +96,7 @@ private final class IntegrationURLProtocol: URLProtocol, @unchecked Sendable {
                     #expect(url.query == nil)
                     body = #"{"tracks":[\#(track)]}"#
                 case ("GET", "/v1/artists/b/albums"):
-                    #expect(url.query == "include_groups=album,single&limit=20&offset=20")
+                    #expect(url.query == "include_groups=album,single&limit=10&offset=20")
                     body = #"{"items":[{"name":"Album"}]}"#
                 case ("GET", "/v1/me/player/queue"):
                     #expect(url.query == nil)

@@ -3,7 +3,7 @@ import AppKit
 @MainActor
 struct PopoverActions {
     var onSignIn: (String, String) -> Void
-    var onPlayTrack: (SpotifyTrack, String?, [String]?) -> Void
+    var onPlayTrack: (SpotifyTrack, String?, [String]?, @escaping () -> Void) -> Void
     var onPlayContext: (String) -> Void
     var onPlayPause: () -> Void
     var onPrevious: () -> Void
@@ -16,8 +16,8 @@ struct PopoverActions {
     var onSettings: () -> Void
     var onSetSoloistKey: () -> Void = {}
     var onAddToQueue: (SpotifyTrack) -> Void = { _ in }
-    var onLikeTrack: (SpotifyTrack) -> Void = { _ in }
-    var onUnlikeTrack: (SpotifyTrack) -> Void = { _ in }
+    var onLikeTrack: (SpotifyTrack, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
+    var onUnlikeTrack: (SpotifyTrack, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
     var onRequestClose: () -> Void
 }
 
@@ -829,6 +829,10 @@ final class PopoverViewController: NSViewController {
         reloadVisibleRowsPreservingSelection()
     }
 
+    func revertOptimisticPlaybackState() {
+        nowPlaying.setPlaybackState(playbackState)
+    }
+
     func setPosition(positionMs: UInt32, durationMs: UInt32) {
         if durationMs > 0 {
             currentDurationMs = durationMs
@@ -865,6 +869,11 @@ final class PopoverViewController: NSViewController {
             knownUnsavedTrackURIs.insert(uri)
             knownSavedTrackURIs.remove(uri)
         }
+    }
+
+    func revertLikedState(uri: String, intendedSaved: Bool) {
+        recordLikedState(uri: uri, saved: !intendedSaved)
+        reloadVisibleRowsPreservingSelection()
     }
 
     private func isTrackSaved(_ track: SpotifyTrack) -> Bool {
@@ -1134,7 +1143,7 @@ final class PopoverViewController: NSViewController {
                 self.likedNextOffset = page.next == nil ? nil : offset + page.itemList.count
                 self.likedLoaded = true
                 self.likedLoading = false
-                if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.libraryDestination == .liked {
+                if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .liked {
                     let previous = self.tableView.selectedRow
                     let scrollOrigin = self.scrollView.contentView.bounds.origin
                     self.rows = self.numberedRows(self.likedTracks)
@@ -1153,7 +1162,7 @@ final class PopoverViewController: NSViewController {
                 guard self.dataEpoch == epoch, self.likedRevision == revision else { return }
                 self.likedLoading = false
                 fputs("[PicoSpot] likedSongs error: \(error.localizedDescription)\n", stderr)
-                if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.libraryDestination == .liked {
+                if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .liked {
                     self.showError(error.localizedDescription, actionTitle: "Retry") { [weak self] in
                         self?.showError("")
                         self?.loadLikedSongs(reset: reset)
@@ -1759,8 +1768,11 @@ final class PopoverViewController: NSViewController {
     private func playRow(_ row: Int) {
         guard rows.indices.contains(row), case .track(let track, let contextURI, _) = rows[row] else { return }
         nowPlaying.setPlaybackState(.loading)
+        let onFailure: () -> Void = { [weak self] in
+            self?.revertOptimisticPlaybackState()
+        }
         if let contextURI {
-            actions.onPlayTrack(track, contextURI, nil)
+            actions.onPlayTrack(track, contextURI, nil, onFailure)
             return
         }
         let index = trackIndex(forRow: row) ?? 0
@@ -1786,7 +1798,7 @@ final class PopoverViewController: NSViewController {
                 tracks = []
             }
         }
-        actions.onPlayTrack(track, nil, Self.continuationURIs(from: tracks, startingAt: index))
+        actions.onPlayTrack(track, nil, Self.continuationURIs(from: tracks, startingAt: index), onFailure)
     }
 
     private func activateRow(_ row: Int) {
@@ -1941,12 +1953,12 @@ final class PopoverViewController: NSViewController {
         Task { [weak self] in
             do {
                 try await api.transferPlayback(deviceID: deviceID, play: true)
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.isPopoverVisible else { return }
                 self.showInfo("Switched to \(device.name)", autoDismissSeconds: 1.8)
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.isPopoverVisible else { return }
                 self.showError(error.localizedDescription)
             }
         }
@@ -2186,12 +2198,18 @@ extension PopoverViewController: NSMenuDelegate {
             if isTrackSaved(track) {
                 add("Remove from Liked Songs") { controller in
                     controller.recordLikedState(uri: track.uri, saved: false)
-                    controller.actions.onUnlikeTrack(track)
+                    controller.actions.onUnlikeTrack(track) { [weak controller] succeeded in
+                        guard !succeeded else { return }
+                        controller?.revertLikedState(uri: track.uri, intendedSaved: false)
+                    }
                 }
             } else {
                 add("Like Song") { controller in
                     controller.recordLikedState(uri: track.uri, saved: true)
-                    controller.actions.onLikeTrack(track)
+                    controller.actions.onLikeTrack(track) { [weak controller] succeeded in
+                        guard !succeeded else { return }
+                        controller?.revertLikedState(uri: track.uri, intendedSaved: true)
+                    }
                 }
             }
             if let artist = track.artists?.first, Self.hasIdentity(id: artist.id, uri: artist.spotifyURI) {

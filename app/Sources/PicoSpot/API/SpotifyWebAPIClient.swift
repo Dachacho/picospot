@@ -195,7 +195,8 @@ final class SpotifyWebAPIClient: Sendable {
     static func artistAlbumsURL(artistID: String, offset: Int = 0, baseURL: URL = baseURL) -> URL? {
         baseURL.appendingPathComponent("v1/artists/\(artistID)/albums").appending(queryItems: [
             URLQueryItem(name: "include_groups", value: "album,single"),
-            URLQueryItem(name: "limit", value: "20"),
+            // 2026 Web API rejects limits above 10 on artist albums with HTTP 400 "Invalid limit".
+            URLQueryItem(name: "limit", value: "10"),
             URLQueryItem(name: "offset", value: String(offset)),
         ])
     }

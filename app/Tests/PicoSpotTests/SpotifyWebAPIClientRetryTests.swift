@@ -541,7 +541,7 @@ private func makeMockSession() -> URLSession {
         let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
         #expect(components.path == "/v1/artists/ar1/albums")
         #expect(items["include_groups"] == "album,single")
-        #expect(items["limit"] == "20")
+        #expect(items["limit"] == "10")
         #expect(items["offset"] == "20")
     }
 

@@ -12,7 +12,7 @@ import Testing
         let api = SpotifyWebAPIClient(tokens: tokens)
         let actions = PopoverActions(
             onSignIn: { _, _ in },
-            onPlayTrack: { _, _, _ in },
+            onPlayTrack: { _, _, _, _ in },
             onPlayContext: { _ in },
             onPlayPause: {},
             onPrevious: {},
