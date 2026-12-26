@@ -459,7 +459,7 @@ private func makeMockSession() -> URLSession {
         #expect(items["limit"] == "10")
     }
 
-    @Test func searchDecodesAndUsesTrackAlbumArtistTypes() async throws {
+    @Test func searchDecodesAndUsesTrackAlbumArtistPlaylistTypes() async throws {
         let tokens = makeTokenProvider(
             validToken: { "token" },
             forceRefresh: { "token" }
@@ -470,7 +470,8 @@ private func makeMockSession() -> URLSession {
 
         MockURLProtocol.reset { _ in
             let body = """
-            {"tracks":{"items":[{"id":"s1","uri":"spotify:track:s1","name":"Found","duration_ms":1000}]}}
+            {"tracks":{"items":[{"id":"s1","uri":"spotify:track:s1","name":"Found","duration_ms":1000}]},
+             "playlists":{"items":[{"id":"p1","uri":"spotify:playlist:p1","name":"Found Mix"}]}}
             """
             return (mockResponse(status: 200), Data(body.utf8))
         }
@@ -480,13 +481,68 @@ private func makeMockSession() -> URLSession {
         #expect(result.trackItems.first?.name == "Found")
         #expect(result.albumItems.isEmpty)
         #expect(result.artistItems.isEmpty)
+        #expect(result.playlistItems.map(\.name) == ["Found Mix"])
 
         let request = try #require(MockURLProtocol.requests.first)
         let components = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) })
         let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
         #expect(items["q"] == "found song")
-        #expect(items["type"] == "track,album,artist")
+        #expect(items["type"] == "track,album,artist,playlist")
         #expect(items["limit"] == "10")
+    }
+
+    @Test func devicesAndTransferPlaybackRoundTrip() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { request in
+            let url = request.url!
+            switch (request.httpMethod, url.path) {
+            case ("GET", "/v1/me/player/devices"):
+                let body = """
+                {"devices":[{"id":"d1","is_active":true,"name":"Desk","type":"Computer"}]}
+                """
+                return (mockResponse(url: url, status: 200), Data(body.utf8))
+            case ("PUT", "/v1/me/player"):
+                return (mockResponse(url: url, status: 204), Data())
+            default:
+                throw URLError(.unsupportedURL)
+            }
+        }
+        defer { MockURLProtocol.reset() }
+
+        let devices = try await client.devices()
+        #expect(devices.map(\.name) == ["Desk"])
+        #expect(devices.first?.isActive == true)
+
+        try await client.transferPlayback(deviceID: "d1", play: true)
+
+        let requests = MockURLProtocol.requests
+        #expect(requests.count == 2)
+        #expect(requests[0].httpMethod == "GET")
+        #expect(requests[0].url?.path == "/v1/me/player/devices")
+        #expect(requests[1].httpMethod == "PUT")
+        #expect(requests[1].url?.path == "/v1/me/player")
+        #expect(requests[1].value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let body = try #require(requests[1].httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(json["device_ids"] as? [String] == ["d1"])
+        #expect(json["play"] as? Bool == true)
+    }
+
+    @Test func artistAlbumsURLSupportsOffsetPagination() throws {
+        let url = try #require(SpotifyWebAPIClient.artistAlbumsURL(artistID: "ar1", offset: 20))
+        let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(components.path == "/v1/artists/ar1/albums")
+        #expect(items["include_groups"] == "album,single")
+        #expect(items["limit"] == "20")
+        #expect(items["offset"] == "20")
     }
 
     @Test func spotifyErrorDescriptionPrefersJSONErrorMessage() {

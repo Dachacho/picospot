@@ -201,6 +201,90 @@ import Testing
         #expect(artist.name == "Artist A")
         #expect(artist.spotifyURI == "spotify:artist:ar1")
         #expect(artist.displayImageURL?.absoluteString == "https://img.example/160")
+        #expect(response.playlistItems.isEmpty)
+    }
+
+    @Test func searchResponseDecodesPlaylistSectionAndAlbumMetadata() throws {
+        let json = """
+        {
+          "playlists": {
+            "items": [
+              null,
+              {
+                "id": "pl1",
+                "name": "Road Mix",
+                "uri": "spotify:playlist:pl1",
+                "items": {"total": 42}
+              }
+            ],
+            "next": null,
+            "total": 2
+          },
+          "albums": {
+            "items": [
+              {
+                "id": "al1",
+                "name": "Discovery",
+                "release_date": "2001-03-12",
+                "album_type": "album",
+                "artists": [{"name": "Daft Punk"}]
+              }
+            ]
+          }
+        }
+        """
+
+        let response = try SpotifyWebAPIClient.decode(SpotifySearchResponse.self, from: Data(json.utf8))
+        #expect(response.playlistItems.count == 1)
+        let playlist = try #require(response.playlistItems.first)
+        #expect(playlist.id == "pl1")
+        #expect(playlist.name == "Road Mix")
+        #expect(playlist.tracks?.total == 42)
+        #expect(response.playlists?.total == 2)
+
+        let album = try #require(response.albumItems.first)
+        #expect(album.releaseDate == "2001-03-12")
+        #expect(album.albumType == "album")
+        #expect(album.releaseYearAndType == "2001 · Album")
+    }
+
+    @Test func albumReleaseYearAndTypeFormatsAndDefaults() throws {
+        let twentyTwentyFour = try SpotifyWebAPIClient.decode(
+            SpotifyAlbum.self,
+            from: Data(#"{"id":"a","name":"Album","release_date":"2024-06-01","album_type":"album"}"#.utf8)
+        )
+        #expect(twentyTwentyFour.releaseYearAndType == "2024 · Album")
+
+        let single = try SpotifyWebAPIClient.decode(
+            SpotifyAlbum.self,
+            from: Data(#"{"id":"a","name":"Single","release_date":"2022-01-14","album_type":"single"}"#.utf8)
+        )
+        #expect(single.releaseYearAndType == "2022 · Single")
+
+        let typeWithoutDate = try SpotifyWebAPIClient.decode(
+            SpotifyAlbum.self,
+            from: Data(#"{"id":"a","name":"EP","album_type":"single"}"#.utf8)
+        )
+        #expect(typeWithoutDate.releaseYearAndType == "Single")
+
+        let dateWithoutType = try SpotifyWebAPIClient.decode(
+            SpotifyAlbum.self,
+            from: Data(#"{"id":"a","name":"Comp","release_date":"2020"}"#.utf8)
+        )
+        #expect(dateWithoutType.releaseYearAndType == "2020 · Album")
+
+        let missingBoth = try SpotifyWebAPIClient.decode(
+            SpotifyAlbum.self,
+            from: Data(#"{"id":"a","name":"Mystery"}"#.utf8)
+        )
+        #expect(missingBoth.releaseDate == nil)
+        #expect(missingBoth.albumType == nil)
+        #expect(missingBoth.releaseYearAndType == "Album")
+
+        let fiveArg = SpotifyAlbum(id: "a", uri: nil, name: "Legacy", artists: nil, images: nil)
+        #expect(fiveArg.releaseDate == nil)
+        #expect(fiveArg.albumType == nil)
+        #expect(fiveArg.releaseYearAndType == "Album")
     }
 
     @Test func playlistsPagingDecoding() throws {
@@ -408,7 +492,7 @@ import Testing
         #expect(components.host == "api.spotify.com")
         #expect(components.path == "/v1/search")
         #expect(items["q"] == "daft punk")
-        #expect(items["type"] == "track,album,artist")
+        #expect(items["type"] == "track,album,artist,playlist")
         #expect(items["limit"] == "10")
     }
 

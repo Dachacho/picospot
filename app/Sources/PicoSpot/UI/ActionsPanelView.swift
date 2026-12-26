@@ -8,7 +8,8 @@ final class ActionsPanelView: NSView {
         case shuffle = 1
         case repeatMode = 2
         case volume = 3
-        case appMenu = 4
+        case devices = 4
+        case appMenu = 5
     }
 
     var onDismiss: (() -> Void)?
@@ -16,11 +17,12 @@ final class ActionsPanelView: NSView {
     var onToggleShuffle: (() -> Void)?
     var onCycleRepeat: (() -> Void)?
     var onSetVolume: ((UInt16) -> Void)?
+    var onOpenDevices: (() -> Void)?
     var onOpenAppMenu: (() -> Void)?
 
     private let panelWidth: CGFloat = 252
     private let panelOrigin = NSPoint(x: 77, y: 51)
-    private let panelHeight: CGFloat = 237 // header (40) + 5 × 37 rows + bottom pad (12)
+    private let panelHeight: CGFloat = 274 // header (40) + 6 × 37 rows + bottom pad (12)
 
     private let panelView = NSView()
     private let headerTitleLabel = NSTextField(labelWithString: "Not Playing")
@@ -201,6 +203,9 @@ final class ActionsPanelView: NSView {
             onCycleRepeat?()
         case .volume:
             toggleMute()
+        case .devices:
+            onDismiss?()
+            onOpenDevices?()
         case .appMenu:
             onDismiss?()
             onOpenAppMenu?()
@@ -258,6 +263,14 @@ final class ActionsPanelView: NSView {
             hidesIcon: true,
             enabled: true
         )
+        rowViews[Command.devices.rawValue].configure(
+            symbol: "hifispeaker",
+            title: "Switch Device…",
+            trailingText: nil,
+            showsReturnHint: false,
+            hidesIcon: false,
+            enabled: true
+        )
         rowViews[Command.appMenu.rawValue].configure(
             symbol: "ellipsis.circle",
             title: "App menu…",
@@ -269,6 +282,12 @@ final class ActionsPanelView: NSView {
         updateVolumeVisuals()
         updateSelectionVisuals()
     }
+
+    var debugPanelHeight: CGFloat { panelView.frame.height }
+    var debugRowCount: Int { rowViews.count }
+    var debugSelectedIndex: Int { selectedIndex }
+    var debugRowTitles: [String] { rowViews.map(\.debugTitle) }
+    var debugRowSymbols: [String?] { rowViews.map(\.debugSymbolName) }
 
     private func updateVolumeVisuals() {
         let iconName = volume > 0 ? "speaker.wave.2" : "speaker.slash"
@@ -307,6 +326,10 @@ private final class ActionRowView: NSView {
     private var trackingAreaRef: NSTrackingArea?
     private var showsReturnHint = false
     private var isRowEnabled = true
+    private var symbolName: String?
+
+    var debugTitle: String { titleLabel.stringValue }
+    var debugSymbolName: String? { symbolName }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -352,6 +375,7 @@ private final class ActionRowView: NSView {
                    enabled: Bool) {
         self.showsReturnHint = showsReturnHint
         self.isRowEnabled = enabled
+        self.symbolName = hidesIcon ? nil : symbol
         iconView.isHidden = hidesIcon
         if let symbol {
             iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?

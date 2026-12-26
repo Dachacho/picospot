@@ -10,6 +10,9 @@ final class NowPlayingView: NSView {
     var onNext: (() -> Void)?
     var onSeek: ((UInt32) -> Void)?
     var onToggleLike: (() -> Void)?
+    var onToggleShuffle: (() -> Void)?
+    var onCycleRepeat: (() -> Void)?
+    var onClickArtist: (() -> Void)?
     var onOpenActions: (() -> Void)?
 
     // Header
@@ -21,7 +24,7 @@ final class NowPlayingView: NSView {
     private let coverContainer = NSView()
     private let artworkView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "Not Playing")
-    private let artistLabel = NSTextField(labelWithString: "")
+    private let artistLabel = ClickableArtistLabel(frame: .zero)
     private let heartButton = QuietSymbolButton()
 
     // Timeline
@@ -30,9 +33,11 @@ final class NowPlayingView: NSView {
     private let durationTimeLabel = NSTextField(labelWithString: "—")
 
     // Transport
+    private let shuffleButton = QuietSymbolButton()
     private let previousButton = QuietSymbolButton()
     private let playPauseButton = QuietSymbolButton()
     private let nextButton = QuietSymbolButton()
+    private let repeatButton = QuietSymbolButton()
 
     // Divider
     private let divider = HairlineView()
@@ -42,6 +47,13 @@ final class NowPlayingView: NSView {
     private var positionMs: UInt32 = 0
     private var isPlaying = false
     private var isLiked = false
+    private var shuffleOn = false
+    private var repeatMode: RepeatMode = .off
+    private var playbackState: PlaybackState = .stopped
+    private var shuffleSymbolName = "shuffle"
+    private var repeatSymbolName = "repeat"
+    private var shuffleAccessibilityLabel = "Shuffle: Off"
+    private var repeatAccessibilityLabel = "Repeat: Off"
 
     override var isFlipped: Bool { true }
 
@@ -102,6 +114,7 @@ final class NowPlayingView: NSView {
         artistLabel.lineBreakMode = .byTruncatingTail
         artistLabel.maximumNumberOfLines = 1
         artistLabel.frame = NSRect(x: 86, y: 86, width: 192, height: 17)
+        artistLabel.onClick = { [weak self] in self?.onClickArtist?() }
         addSubview(artistLabel)
 
         // Heart centered at (310, 81) in 36×36 target
@@ -142,6 +155,15 @@ final class NowPlayingView: NSView {
         addSubview(durationTimeLabel)
 
         // Transport centers at x 123, 170, 217, y 165 (30×32 targets)
+        // Quiet Shuffle/Repeat flank the transport at x 62 and x 248.
+        shuffleButton.frame = NSRect(x: 62, y: 149, width: 30, height: 32)
+        shuffleButton.setSymbol("shuffle", pointSize: 12, weight: .medium, accessibility: "Shuffle: Off")
+        shuffleButton.normalTint = PicoSpotTheme.tertiaryText
+        shuffleButton.target = self
+        shuffleButton.action = #selector(shufflePressed)
+        shuffleButton.toolTip = "Shuffle: Off"
+        addSubview(shuffleButton)
+
         previousButton.frame = NSRect(x: 108, y: 149, width: 30, height: 32)
         previousButton.setSymbol("backward.fill", pointSize: 13, weight: .medium, accessibility: "Previous track")
         previousButton.normalTint = PicoSpotTheme.secondaryControlInk
@@ -166,6 +188,14 @@ final class NowPlayingView: NSView {
         nextButton.toolTip = "Next"
         addSubview(nextButton)
 
+        repeatButton.frame = NSRect(x: 248, y: 149, width: 30, height: 32)
+        repeatButton.setSymbol("repeat", pointSize: 12, weight: .medium, accessibility: "Repeat: Off")
+        repeatButton.normalTint = PicoSpotTheme.tertiaryText
+        repeatButton.target = self
+        repeatButton.action = #selector(repeatPressed)
+        repeatButton.toolTip = "Repeat: Off"
+        addSubview(repeatButton)
+
         // Full-width hairline at y 196 (bottom edge of 197 pt header)
         divider.frame = NSRect(x: 0, y: 196, width: 340, height: 1)
         divider.autoresizingMask = [.width]
@@ -173,6 +203,7 @@ final class NowPlayingView: NSView {
 
         setArtwork(nil)
         setLiked(false)
+        setShuffleRepeat(shuffle: false, repeatMode: .off)
         setTrack(nil)
         updateLayerColors()
     }
@@ -201,6 +232,7 @@ final class NowPlayingView: NSView {
             artistLabel.stringValue = track.artist
             artistLabel.toolTip = track.artist
             artistLabel.setAccessibilityValue(track.artist)
+            artistLabel.isClickable = !track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if durationMs == 0 && track.durationMs > 0 {
                 setDuration(track.durationMs)
             } else if track.durationMs == 0 {
@@ -214,6 +246,7 @@ final class NowPlayingView: NSView {
             artistLabel.stringValue = ""
             artistLabel.toolTip = nil
             artistLabel.setAccessibilityValue("")
+            artistLabel.isClickable = false
             durationMs = 0
             positionMs = 0
             currentTimeLabel.stringValue = "0:00"
@@ -239,6 +272,7 @@ final class NowPlayingView: NSView {
     }
 
     func setPlaybackState(_ state: PlaybackState) {
+        playbackState = state
         isPlaying = (state == .playing)
         headerBars.isExpanded = isPlaying
         let symbol = isPlaying ? "pause.fill" : "play.fill"
@@ -282,12 +316,49 @@ final class NowPlayingView: NSView {
         heartButton.toolTip = liked ? "Remove from Liked Songs" : "Like song"
     }
 
+    func setShuffleRepeat(shuffle: Bool, repeatMode: RepeatMode) {
+        shuffleOn = shuffle
+        self.repeatMode = repeatMode
+
+        shuffleSymbolName = "shuffle"
+        let shuffleLabel = shuffle ? "Shuffle: On" : "Shuffle: Off"
+        shuffleAccessibilityLabel = shuffleLabel
+        shuffleButton.setSymbol(shuffleSymbolName, pointSize: 12, weight: .medium, accessibility: shuffleLabel)
+        shuffleButton.normalTint = shuffle ? PicoSpotTheme.primaryInk : PicoSpotTheme.tertiaryText
+        shuffleButton.toolTip = shuffleLabel
+
+        switch repeatMode {
+        case .off:
+            repeatSymbolName = "repeat"
+            repeatButton.normalTint = PicoSpotTheme.tertiaryText
+        case .context:
+            repeatSymbolName = "repeat"
+            repeatButton.normalTint = PicoSpotTheme.primaryInk
+        case .track:
+            repeatSymbolName = "repeat.1"
+            repeatButton.normalTint = PicoSpotTheme.primaryInk
+        }
+        let repeatLabel: String
+        switch repeatMode {
+        case .off: repeatLabel = "Repeat: Off"
+        case .context: repeatLabel = "Repeat: Context"
+        case .track: repeatLabel = "Repeat: Track"
+        }
+        repeatAccessibilityLabel = repeatLabel
+        repeatButton.setSymbol(repeatSymbolName, pointSize: 12, weight: .medium, accessibility: repeatLabel)
+        repeatButton.toolTip = repeatLabel
+    }
+
     private func updateControlsEnabled() {
         heartButton.isEnabled = hasTrack
+        shuffleButton.isEnabled = hasTrack
         previousButton.isEnabled = hasTrack
         playPauseButton.isEnabled = hasTrack
         nextButton.isEnabled = hasTrack
+        repeatButton.isEnabled = hasTrack
     }
+
+    var deviceMenuAnchorView: NSView { actionsTrigger }
 
     static func formatTime(_ milliseconds: UInt32) -> String {
         let totalSeconds = Int(milliseconds / 1000)
@@ -304,6 +375,24 @@ final class NowPlayingView: NSView {
     var debugCurrentTimeText: String { currentTimeLabel.stringValue }
     var debugHighlightedTickIndex: Int? { scrubber.highlightedTickIndex }
     var debugScrubberEnabled: Bool { scrubber.hasKnownDuration }
+    var debugShuffleOn: Bool { shuffleOn }
+    var debugRepeatMode: RepeatMode { repeatMode }
+    var debugShuffleTooltip: String { shuffleButton.toolTip ?? "" }
+    var debugRepeatTooltip: String { repeatButton.toolTip ?? "" }
+    var debugShuffleAccessibility: String { shuffleAccessibilityLabel }
+    var debugRepeatAccessibility: String { repeatAccessibilityLabel }
+    var debugShuffleSymbolName: String { shuffleSymbolName }
+    var debugRepeatSymbolName: String { repeatSymbolName }
+    var debugShuffleShowsActiveTint: Bool { shuffleOn }
+    var debugRepeatShowsActiveTint: Bool { repeatMode != .off }
+    var debugArtistClickable: Bool { artistLabel.isClickable }
+    var debugPlaybackState: PlaybackState { playbackState }
+    var debugShuffleFrame: NSRect { shuffleButton.frame }
+    var debugRepeatFrame: NSRect { repeatButton.frame }
+
+    func debugClickShuffle() { shuffleButton.performClick(nil) }
+    func debugClickRepeat() { repeatButton.performClick(nil) }
+    func debugClickArtist() { artistLabel.debugClick() }
 
     // MARK: Actions
 
@@ -311,6 +400,92 @@ final class NowPlayingView: NSView {
     @objc private func previousPressed() { onPrevious?() }
     @objc private func nextPressed() { onNext?() }
     @objc private func heartPressed() { onToggleLike?() }
+    @objc private func shufflePressed() { onToggleShuffle?() }
+    @objc private func repeatPressed() { onCycleRepeat?() }
+}
+
+/// Artist label that behaves as a subtle link when a track is playing.
+@MainActor
+private final class ClickableArtistLabel: NSTextField {
+    var onClick: (() -> Void)?
+    var isClickable = false {
+        didSet {
+            if oldValue != isClickable {
+                if !isClickable { isHovered = false }
+                updateAppearance()
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isEditable = false
+        isSelectable = false
+        isBordered = false
+        isBezeled = false
+        drawsBackground = false
+        focusRingType = .none
+        alignment = .left
+        setAccessibilityRole(.staticText)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isClickable else { return }
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isClickable else {
+            super.mouseDown(with: event)
+            return
+        }
+        onClick?()
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isClickable {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    private func updateAppearance() {
+        textColor = (isClickable && isHovered) ? PicoSpotTheme.primaryInk : PicoSpotTheme.secondaryText
+    }
+
+    func debugClick() {
+        guard isClickable else { return }
+        onClick?()
+    }
 }
 
 /// Clickable "Actions  ⌘ K" header trigger with subtle hover feedback.

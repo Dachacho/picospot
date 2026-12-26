@@ -65,6 +65,42 @@ struct SpotifyAlbum: Codable, Sendable, Equatable {
     let name: String
     let artists: [SpotifyArtist]?
     let images: [SpotifyImage]?
+    let releaseDate: String?
+    let albumType: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case uri
+        case name
+        case artists
+        case images
+        case releaseDate = "release_date"
+        case albumType = "album_type"
+    }
+
+    init(id: String?,
+         uri: String?,
+         name: String,
+         artists: [SpotifyArtist]?,
+         images: [SpotifyImage]?,
+         releaseDate: String? = nil,
+         albumType: String? = nil) {
+        self.id = id
+        self.uri = uri
+        self.name = name
+        self.artists = artists
+        self.images = images
+        self.releaseDate = releaseDate
+        self.albumType = albumType
+    }
+
+    var releaseYearAndType: String {
+        let year = releaseDate?.prefix(4).description ?? ""
+        let trimmedType = albumType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let type = trimmedType.isEmpty ? "Album" : trimmedType.capitalized
+        if year.isEmpty { return type }
+        return "\(year) · \(type)"
+    }
 
     var spotifyURI: String? {
         if let uri { return uri }
@@ -379,10 +415,12 @@ struct SpotifySearchResponse: Codable, Sendable {
     let tracks: Paging<SpotifyTrack>?
     let albums: Paging<SpotifyAlbum>?
     let artists: Paging<SpotifyArtist>?
+    let playlists: Paging<SpotifyPlaylist>?
 
     var trackItems: [SpotifyTrack] { tracks?.itemList ?? [] }
     var albumItems: [SpotifyAlbum] { albums?.itemList ?? [] }
     var artistItems: [SpotifyArtist] { artists?.itemList ?? [] }
+    var playlistItems: [SpotifyPlaylist] { playlists?.itemList ?? [] }
 }
 
 struct SpotifyPlaylistTrackItem: Codable, Sendable {

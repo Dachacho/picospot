@@ -223,6 +223,9 @@ final class TrackRowView: NSTableCellView {
         setAccessibilityLabel(trailingLabel.stringValue.isEmpty ? title : "\(title), \(trailingLabel.stringValue)")
     }
 
+    var debugTitleText: String { titleLabel.stringValue }
+    var debugTrailingText: String { trailingLabel.stringValue }
+
     override func prepareForReuse() {
         super.prepareForReuse()
         resetContent()

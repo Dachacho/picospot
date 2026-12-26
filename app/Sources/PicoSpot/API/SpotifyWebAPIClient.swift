@@ -92,7 +92,7 @@ final class SpotifyWebAPIClient: Sendable {
         var components = URLComponents(url: baseURL.appendingPathComponent("v1/search"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
             URLQueryItem(name: "q", value: query),
-            URLQueryItem(name: "type", value: "track,album,artist"),
+            URLQueryItem(name: "type", value: "track,album,artist,playlist"),
             // 2026 Personal Tier returns at most 10 items per type. Always request 10.
             URLQueryItem(name: "limit", value: "10"),
         ]
