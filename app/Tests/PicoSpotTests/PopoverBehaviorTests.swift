@@ -186,6 +186,57 @@ private final class PopoverTestCounter: @unchecked Sendable {
         ))
     }
 
+    @Test func progressCatchesUpWhenPopoverReopensAndTimerResumes() async throws {
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+        }
+        vc.handlePopoverWillShow()
+        vc.setPlaybackState(.playing, positionMs: 10_000, durationMs: 200_000)
+        try await waitUntil { vc.debugCurrentPositionMs > 10_000 }
+        #expect(vc.debugCurrentPositionMs > 10_000)
+
+        vc.handlePopoverClosed()
+        vc.debugAdvanceClock(by: 30)
+        vc.handlePopoverWillShow()
+        // Hidden for 30s while playing: reopen catches up instead of staying stale.
+        #expect(vc.debugCurrentPositionMs >= 40_000)
+        let reopenedAt = vc.debugCurrentPositionMs
+        try await waitUntil { vc.debugCurrentPositionMs > reopenedAt }
+        #expect(vc.debugCurrentPositionMs > reopenedAt)
+    }
+
+    @Test func hiddenProgressCatchesUpAndClampsToDuration() {
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+        }
+        vc.handlePopoverWillShow()
+        vc.setPlaybackState(.playing, positionMs: 190_000, durationMs: 200_000)
+        vc.handlePopoverClosed()
+        vc.debugAdvanceClock(by: 30)
+        vc.handlePopoverWillShow()
+        #expect(vc.debugCurrentPositionMs == 200_000)
+    }
+
+    @Test func pausedWhileHiddenDoesNotAdvanceOnReopen() {
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+        }
+        vc.handlePopoverWillShow()
+        vc.setPlaybackState(.playing, positionMs: 10_000, durationMs: 200_000)
+        vc.handlePopoverClosed()
+        vc.debugAdvanceClock(by: 5)
+        vc.setPlaybackState(.paused, positionMs: nil, durationMs: 200_000)
+        vc.debugAdvanceClock(by: 30)
+        vc.handlePopoverWillShow()
+        #expect(vc.debugCurrentPositionMs >= 15_000 && vc.debugCurrentPositionMs < 16_000)
+    }
+
     @Test func playbackChangedWithNilPositionPreservesCurrentPosition() {
         let (vc, session) = makeController()
         defer { session.invalidateAndCancel() }

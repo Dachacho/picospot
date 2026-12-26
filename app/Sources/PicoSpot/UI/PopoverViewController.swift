@@ -174,6 +174,8 @@ final class PopoverViewController: NSViewController {
     private var playbackState: PlaybackState = .stopped
     private var currentPositionMs: UInt32 = 0
     private var currentDurationMs: UInt32 = 0
+    private var positionAnchorDate: Date?
+    private var clockOffset: TimeInterval = 0
     private var volume: UInt16 = 52428
     private var liked = false
     private var shuffleOn = false
@@ -701,6 +703,7 @@ final class PopoverViewController: NSViewController {
         isPopoverVisible = true
         rootView.state = .active
         installKeyMonitor()
+        advanceProgressToNow()
         updateProgressTimer()
         if !isOnboardingVisible {
             refreshCurrentView()
@@ -797,6 +800,7 @@ final class PopoverViewController: NSViewController {
         currentArtworkURL = track.flatMap { URL(string: $0.artworkURL) }
         currentPositionMs = 0
         currentDurationMs = track?.durationMs ?? 0
+        positionAnchorDate = (track != nil && playbackState == .playing) ? nowDate() : nil
         liked = false
         nowPlaying.setTrack(track)
         nowPlaying.setArtwork(nil)
@@ -815,6 +819,9 @@ final class PopoverViewController: NSViewController {
     }
 
     func setPlaybackState(_ state: PlaybackState, positionMs: UInt32?, durationMs: UInt32) {
+        if positionMs == nil, playbackState == .playing {
+            advanceProgressToNow()
+        }
         playbackState = state
         if durationMs > 0 {
             currentDurationMs = durationMs
@@ -824,6 +831,7 @@ final class PopoverViewController: NSViewController {
             currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)
             nowPlaying.setPosition(currentPositionMs)
         }
+        positionAnchorDate = (state == .playing) ? nowDate() : nil
         nowPlaying.setPlaybackState(state)
         updateProgressTimer()
         reloadVisibleRowsPreservingSelection()
@@ -838,8 +846,9 @@ final class PopoverViewController: NSViewController {
             currentDurationMs = durationMs
             nowPlaying.setDuration(durationMs)
         }
-        currentPositionMs = positionMs
-        nowPlaying.setPosition(positionMs)
+        currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)
+        positionAnchorDate = (playbackState == .playing) ? nowDate() : nil
+        nowPlaying.setPosition(currentPositionMs)
     }
 
     func setVolume(_ volume: UInt16) {
@@ -935,18 +944,35 @@ final class PopoverViewController: NSViewController {
         progressTimer = nil
     }
 
-    @objc private func progressTick() {
-        guard isPopoverVisible, playbackState == .playing else {
-            invalidateProgressTimer()
-            return
-        }
-        let next = currentPositionMs &+ 1000
+    private func nowDate() -> Date {
+        Date().addingTimeInterval(clockOffset)
+    }
+
+    /// Advances the visible position using wall-clock elapsed time so a stopped
+    /// timer (popover hidden) never leaves the timeline stuck in the past.
+    private func advanceProgressToNow() {
+        let now = nowDate()
+        guard playbackState == .playing, let anchor = positionAnchorDate else { return }
+        positionAnchorDate = now
+        let elapsed = now.timeIntervalSince(anchor)
+        guard elapsed > 0 else { return }
+        let elapsedMs = UInt32(min(Double(UInt32.max), elapsed * 1000))
+        let (sum, overflow) = currentPositionMs.addingReportingOverflow(elapsedMs)
+        let next = overflow ? UInt32.max : sum
         if currentDurationMs > 0 {
             currentPositionMs = min(next, currentDurationMs)
         } else {
             currentPositionMs = next
         }
         nowPlaying.setPosition(currentPositionMs)
+    }
+
+    @objc private func progressTick() {
+        guard isPopoverVisible, playbackState == .playing else {
+            invalidateProgressTimer()
+            return
+        }
+        advanceProgressToNow()
     }
 
     // MARK: Data loading
@@ -1969,6 +1995,7 @@ final class PopoverViewController: NSViewController {
     var debugStatusText: String { statusLabel.stringValue }
     var debugIsStatusHidden: Bool { statusLabel.isHidden }
     var debugCurrentPositionMs: UInt32 { currentPositionMs }
+    func debugAdvanceClock(by seconds: TimeInterval) { clockOffset += seconds }
     var debugIsInPlaylistDetail: Bool { playlistDetail != nil }
     var debugIsInAlbumDetail: Bool { albumDetail != nil }
     var debugIsInArtistDetail: Bool { artistDetail != nil }
