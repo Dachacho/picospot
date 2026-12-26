@@ -263,7 +263,10 @@ final class NowPlayingView: NSView {
 
     func setPosition(_ ms: UInt32) {
         positionMs = durationMs > 0 ? min(ms, durationMs) : ms
-        currentTimeLabel.stringValue = Self.formatTime(positionMs)
+        let formatted = Self.formatTime(positionMs)
+        if currentTimeLabel.stringValue != formatted {
+            currentTimeLabel.stringValue = formatted
+        }
         if durationMs > 0 {
             scrubber.update(fraction: Double(positionMs) / Double(durationMs), hasKnownDuration: true)
         } else {

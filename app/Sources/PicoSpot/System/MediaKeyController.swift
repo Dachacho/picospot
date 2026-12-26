@@ -18,6 +18,9 @@ final class MediaKeyController: NSObject {
     private var elapsedMs: UInt32 = 0
     private var playbackState: PlaybackState = .stopped
     private var artwork: NSImage?
+    private var cachedMediaArtwork: MPMediaItemArtwork?
+    private var lastPushedPositionDate: Date?
+    private var lastPushedPositionMs: UInt32 = 0
     private var commandsRegistered = false
 
     override init() {
@@ -71,24 +74,40 @@ final class MediaKeyController: NSObject {
         durationMs = track?.durationMs ?? 0
         elapsedMs = 0
         artwork = nil
+        cachedMediaArtwork = nil
         pushNowPlayingInfo()
     }
 
     func setArtwork(_ image: NSImage?) {
         artwork = image
+        cachedMediaArtwork = image.map { Self.makeMediaArtwork(for: $0) }
         pushNowPlayingInfo()
     }
 
     func setPlaybackState(_ state: PlaybackState) {
+        let changed = playbackState != state
         playbackState = state
+        guard changed else { return }
         MPNowPlayingInfoCenter.default().playbackState = Self.nowPlayingState(for: state)
         pushNowPlayingInfo()
     }
 
     func setPosition(_ positionMs: UInt32, durationMs: UInt32) {
-        elapsedMs = positionMs
+        let durationChanged = durationMs > 0 && durationMs != self.durationMs
         if durationMs > 0 {
             self.durationMs = durationMs
+        }
+        elapsedMs = positionMs
+        if !durationChanged, let lastDate = lastPushedPositionDate {
+            let expectedMs: Double
+            if playbackState == .playing {
+                expectedMs = Double(lastPushedPositionMs) + Date().timeIntervalSince(lastDate) * 1000.0
+            } else {
+                expectedMs = Double(lastPushedPositionMs)
+            }
+            if abs(Double(positionMs) - expectedMs) < 1500.0 {
+                return
+            }
         }
         pushNowPlayingInfo()
     }
@@ -100,6 +119,9 @@ final class MediaKeyController: NSObject {
         durationMs = 0
         elapsedMs = 0
         artwork = nil
+        cachedMediaArtwork = nil
+        lastPushedPositionDate = nil
+        lastPushedPositionMs = 0
         playbackState = .stopped
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -108,6 +130,7 @@ final class MediaKeyController: NSObject {
     private func pushNowPlayingInfo() {
         guard let title, !title.isEmpty else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            lastPushedPositionDate = nil
             return
         }
         var info: [String: Any] = [
@@ -119,9 +142,11 @@ final class MediaKeyController: NSObject {
             MPNowPlayingInfoPropertyPlaybackRate: playbackState == .playing ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
         ]
-        if let artwork {
-            info[MPMediaItemPropertyArtwork] = Self.makeMediaArtwork(for: artwork)
+        if let cachedMediaArtwork {
+            info[MPMediaItemPropertyArtwork] = cachedMediaArtwork
         }
+        lastPushedPositionDate = Date()
+        lastPushedPositionMs = elapsedMs
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = Self.nowPlayingState(for: playbackState)
     }

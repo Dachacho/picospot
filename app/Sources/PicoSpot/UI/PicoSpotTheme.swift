@@ -271,10 +271,14 @@ final class TickScrubberView: NSControl, @preconcurrency NSAccessibilitySlider {
     func update(fraction: Double, hasKnownDuration: Bool) {
         guard !isDragging else { return }
         let clamped = max(0.0, min(1.0, fraction))
+        let previousTick = highlightedTickIndex
+        let previousKnown = self.hasKnownDuration
         self.fraction = clamped
         self.hasKnownDuration = hasKnownDuration
         isEnabled = hasKnownDuration
-        needsDisplay = true
+        if previousTick != highlightedTickIndex || previousKnown != hasKnownDuration {
+            needsDisplay = true
+        }
     }
 
     var highlightedTickIndex: Int? {

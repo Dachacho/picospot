@@ -99,6 +99,7 @@ final class ArtworkCache {
             task.cancel()
             inFlight.removeValue(forKey: key)
         }
+        session.configuration.urlCache?.removeAllCachedResponses()
     }
 
     func clearAll() {

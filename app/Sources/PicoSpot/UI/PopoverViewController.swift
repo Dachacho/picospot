@@ -683,6 +683,7 @@ final class PopoverViewController: NSViewController {
 
     func handlePopoverWillShow() {
         isPopoverVisible = true
+        rootView.state = .active
         installKeyMonitor()
         updateProgressTimer()
         if !isOnboardingVisible {
@@ -693,6 +694,7 @@ final class PopoverViewController: NSViewController {
 
     func handlePopoverClosed() {
         isPopoverVisible = false
+        rootView.state = .inactive
         invalidateProgressTimer()
         removeKeyMonitor()
         setActionsOpen(false)
@@ -811,22 +813,29 @@ final class PopoverViewController: NSViewController {
 
     func setVolume(_ volume: UInt16) {
         self.volume = volume
-        syncActionsPanel()
+        if isActionsOpen {
+            syncActionsPanel()
+        }
     }
 
     func setLiked(_ isLiked: Bool) {
         liked = isLiked
         nowPlaying.setLiked(isLiked)
-        syncActionsPanel()
+        if isActionsOpen {
+            syncActionsPanel()
+        }
     }
 
     func setShuffleRepeat(shuffle: Bool, repeatMode: RepeatMode) {
         shuffleOn = shuffle
         self.repeatMode = repeatMode
-        syncActionsPanel()
+        if isActionsOpen {
+            syncActionsPanel()
+        }
     }
 
     private func reloadVisibleRowsPreservingSelection() {
+        guard isPopoverVisible else { return }
         let selected = tableView.selectedRow
         let visibleRange = tableView.rows(in: tableView.visibleRect)
         guard visibleRange.length > 0 else { return }
