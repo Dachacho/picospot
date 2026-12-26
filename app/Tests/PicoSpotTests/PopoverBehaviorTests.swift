@@ -57,7 +57,7 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         let cache = ArtworkCache(session: session)
         var actions = PopoverActions(
             onSignIn: { _, _ in },
-            onPlayTrack: { _, _ in },
+            onPlayTrack: { _, _, _ in },
             onPlayContext: { _ in },
             onPlayPause: {},
             onPrevious: {},
@@ -413,7 +413,7 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         mockLibrary()
         var played: [String] = []
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { played = [$0.uri, $1 ?? ""] }
+            actions.onPlayTrack = { track, contextURI, _ in played = [track.uri, contextURI ?? ""] }
         })
         defer {
             vc.handlePopoverClosed()
@@ -500,6 +500,83 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(commands == ["like", "play", "previous", "next", "play"])
     }
 
+    @Test func likedSongActivationPassesOrderedDeduplicatedContinuationURIs() async throws {
+        var items: [String] = []
+        for index in 1...55 {
+            // Duplicate track 1 at index 2 so deduplication is exercised.
+            let suffix = index == 2 ? 1 : index
+            let track = #"{"id":"t\#(suffix)","uri":"spotify:track:t\#(suffix)","name":"Track \#(suffix)","duration_ms":1000}"#
+            items.append(#"{"track":\#(track)}"#)
+        }
+        let likedBody = #"{"items":[\#(items.joined(separator: ","))],"next":null}"#
+        PopoverMockURLProtocol.reset { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/v1/me/tracks" {
+                return (response, Data(likedBody.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+
+        var played: (SpotifyTrack, String?, [String]?)?
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { played = ($0, $1, $2) }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 55 }
+
+        // Move from row 0 to row 1 and activate it.
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 125))
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+
+        let result = try #require(played)
+        #expect(result.0.uri == "spotify:track:t1")
+        #expect(result.1 == nil)
+        let uris = try #require(result.2)
+        #expect(uris.count == 50)
+        #expect(Set(uris).count == 50)
+        #expect(uris.first == "spotify:track:t1")
+        #expect(uris[1] == "spotify:track:t3")
+        #expect(uris.last == "spotify:track:t51")
+        let expected = Array(1...51).filter { $0 != 2 }.prefix(50).map { "spotify:track:t\($0)" }
+        #expect(uris == expected)
+    }
+
+    @Test func playlistTrackActivationKeepsContextURIAndNilContinuation() async throws {
+        mockLibrary()
+        var played: (SpotifyTrack, String?, [String]?)?
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { played = ($0, $1, $2) }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugEnterPlaylist(SpotifyPlaylist(
+            id: "p",
+            name: "Mix",
+            uri: "spotify:playlist:p",
+            images: nil,
+            tracks: nil
+        ))
+        try await waitUntil { vc.debugRowCount == 2 }
+        #expect(vc.debugSelectedRow == 1)
+
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+
+        let result = try #require(played)
+        #expect(result.0.uri == "spotify:track:t")
+        #expect(result.1 == "spotify:playlist:p")
+        #expect(result.2 == nil)
+    }
+
     @Test func infoDismissalCannotEraseANewerError() async throws {
         mockLibrary()
         let (vc, session) = makeController()
@@ -516,5 +593,167 @@ private final class PopoverMockURLProtocol: URLProtocol, @unchecked Sendable {
         try await Task.sleep(for: .milliseconds(60))
         #expect(vc.debugBannerIsError)
         #expect(vc.debugBannerText == "Failed")
+    }
+
+    @Test func searchRanksMatchingArtistAsTopResultAndDeduplicatesSections() async throws {
+        let searchBody = #"""
+        {
+          "tracks":{"items":[{"id":"t1","uri":"spotify:track:t1","name":"Daft Punk Track","duration_ms":1000,"artists":[{"name":"Daft Punk"}]}]},
+          "albums":{"items":[{"id":"al1","uri":"spotify:album:al1","name":"Daft Punk","artists":[{"name":"Daft Punk"}]}]},
+          "artists":{"items":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"},{"id":"ar2","uri":"spotify:artist:ar2","name":"Daft Punk Tribute"}]}
+        }
+        """#
+        PopoverMockURLProtocol.reset { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/v1/search" {
+                return (response, Data(searchBody.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugSetSearchText("  Daft Punk  ")
+        try await waitUntil { vc.debugRowCount == 8 }
+
+        // Top Result (artist) -> Songs -> Artists -> Albums; exact artist beats
+        // the equal-scoring album and is removed from the Artists group.
+        #expect(vc.debugSelectedRow == 1)
+        #expect(vc.debugMenu(for: 0).items.isEmpty)
+        #expect(vc.debugMenu(for: 1).items.map(\.title) == ["View Artist", "Play Artist", "Copy Spotify Link"])
+        #expect(vc.debugMenu(for: 2).items.isEmpty)
+        #expect(vc.debugMenu(for: 3).items.map(\.title) == ["Play", "Add to Queue", "Like Song", "Copy Spotify Link"])
+        #expect(vc.debugMenu(for: 4).items.isEmpty)
+        #expect(vc.debugMenu(for: 5).items.map(\.title) == ["View Artist", "Play Artist", "Copy Spotify Link"])
+        #expect(vc.debugMenu(for: 6).items.isEmpty)
+        #expect(vc.debugMenu(for: 7).items.map(\.title) == ["View Tracks", "Play Album", "Copy Spotify Link"])
+    }
+
+    @Test func artistDrillDownShowsPopularAndAlbumsAndUnwindsThroughAlbumToSearch() async throws {
+        let searchBody = #"{"tracks":{"items":[{"id":"t1","uri":"spotify:track:t1","name":"Daft Punk Track","duration_ms":1000}]},"albums":{"items":[{"id":"al1","uri":"spotify:album:al1","name":"Discovery"}]},"artists":{"items":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"}]}}"#
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/search":
+                return (response, Data(searchBody.utf8))
+            case "/v1/artists/ar1/top-tracks":
+                return (response, Data(#"{"tracks":[{"id":"p1","uri":"spotify:track:p1","name":"One More Time","duration_ms":1000},{"id":"p2","uri":"spotify:track:p2","name":"Around the World","duration_ms":2000}]}"#.utf8))
+            case "/v1/artists/ar1/albums":
+                return (response, Data(#"{"items":[{"id":"al1","uri":"spotify:album:al1","name":"Discovery"},{"id":"al2","uri":"spotify:album:al2","name":"Homework"}],"next":null}"#.utf8))
+            case "/v1/albums/al1/tracks":
+                return (response, Data(#"{"items":[{"id":"a1t1","uri":"spotify:track:a1t1","name":"Album Track","duration_ms":1000}],"next":null}"#.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        var played: (SpotifyTrack, String?, [String]?)?
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { played = ($0, $1, $2) }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugSetSearchText("daft punk")
+        try await waitUntil { vc.debugRowCount == 6 }
+
+        let enter = try makeKeyEvent(keyCode: 36)
+        vc.debugHandleKeyDown(enter)
+        #expect(vc.debugIsInArtistDetail)
+        #expect(vc.debugStatusText == "Loading artist…")
+
+        // back, Popular header, 2 tracks, Albums header, 2 albums.
+        try await waitUntil { vc.debugRowCount == 7 }
+        #expect(vc.debugIsStatusHidden)
+        #expect(vc.debugSelectedRow == 2)
+
+        vc.debugHandleKeyDown(enter)
+        let trackPlay = try #require(played)
+        #expect(trackPlay.0.uri == "spotify:track:p1")
+        #expect(trackPlay.1 == nil)
+        #expect(trackPlay.2 == ["spotify:track:p1", "spotify:track:p2"])
+
+        let down = try makeKeyEvent(keyCode: 125)
+        vc.debugHandleKeyDown(down)
+        vc.debugHandleKeyDown(down)
+        #expect(vc.debugSelectedRow == 5)
+        vc.debugHandleKeyDown(enter)
+        #expect(vc.debugIsInAlbumDetail)
+        #expect(vc.debugIsInArtistDetail)
+        try await waitUntil { vc.debugRowCount == 2 }
+
+        let esc = try makeKeyEvent(keyCode: 53)
+        vc.debugHandleKeyDown(esc)
+        #expect(!vc.debugIsInAlbumDetail)
+        #expect(vc.debugIsInArtistDetail)
+        #expect(vc.debugRowCount == 7)
+
+        vc.debugHandleKeyDown(esc)
+        #expect(!vc.debugIsInArtistDetail)
+        #expect(vc.debugIsSearching)
+        #expect(vc.debugRowCount == 6)
+        #expect(vc.debugSelectedRow == 1)
+    }
+
+    @Test func artistWithoutIDFallsBackToPlayingContext() async throws {
+        let searchBody = #"{"artists":{"items":[{"uri":"spotify:artist:no-id","name":"Ghost"}]}}"#
+        PopoverMockURLProtocol.reset { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(searchBody.utf8))
+        }
+        var contexts: [String] = []
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayContext = { contexts.append($0) }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugSetSearchText("ghost")
+        try await waitUntil { vc.debugRowCount == 2 }
+        #expect(vc.debugSelectedRow == 1)
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+        #expect(contexts == ["spotify:artist:no-id"])
+        #expect(!vc.debugIsInArtistDetail)
+    }
+
+    @Test func artistDetailRendersRemainingSectionWhenOneFetchFails() async throws {
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            switch url.path {
+            case "/v1/artists/ar1/top-tracks":
+                let response = HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (response, Data("failed".utf8))
+            case "/v1/artists/ar1/albums":
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data(#"{"items":[{"id":"al1","uri":"spotify:album:al1","name":"Discovery"}],"next":null}"#.utf8))
+            default:
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugEnterArtist(SpotifyArtist(id: "ar1", uri: "spotify:artist:ar1", name: "Daft Punk", images: nil))
+        #expect(vc.debugIsInArtistDetail)
+        #expect(vc.debugStatusText == "Loading artist…")
+        // back, Albums header, album row.
+        try await waitUntil { vc.debugRowCount == 3 }
+        #expect(vc.debugIsStatusHidden)
+        #expect(vc.debugBannerText.isEmpty)
     }
 }

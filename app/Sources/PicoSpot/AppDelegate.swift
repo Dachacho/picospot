@@ -134,8 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onSignIn: { [weak self] clientID, soloistKey in
                 self?.beginSignIn(clientID: clientID, soloistAPIKey: soloistKey)
             },
-            onPlayTrack: { [weak self] track, contextURI in
-                self?.playTrack(track, contextURI: contextURI)
+            onPlayTrack: { [weak self] track, contextURI, uris in
+                self?.playTrack(track, contextURI: contextURI, uris: uris)
             },
             onPlayContext: { [weak self] uri in self?.playContext(uri) },
             onPlayPause: { [weak self] in self?.engine?.playPause() },
@@ -433,20 +433,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: Playback Actions
 
-    private func playTrack(_ track: SpotifyTrack, contextURI: String?) {
-        if let deviceID, let contextURI, !deviceID.isEmpty, soloistLoggedIn {
-            let uri = track.uri
+    private func playTrack(_ track: SpotifyTrack, contextURI: String?, uris: [String]?) {
+        let uri = track.uri
+        if let deviceID, !deviceID.isEmpty, soloistLoggedIn {
             Task { [weak self] in
                 guard let self else { return }
                 do {
-                    try await self.api.play(deviceID: deviceID, contextURI: contextURI, offsetURI: uri)
+                    if let contextURI {
+                        try await self.api.play(deviceID: deviceID, contextURI: contextURI, offsetURI: uri)
+                    } else if let uris, uris.count > 1 {
+                        try await self.api.play(deviceID: deviceID, uris: uris)
+                    } else {
+                        self.playDirectly(uri: uri)
+                    }
                 } catch {
                     fputs("[PicoSpot] Web API play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
                     self.playDirectly(uri: uri)
                 }
             }
         } else {
-            playDirectly(uri: track.uri)
+            playDirectly(uri: uri)
         }
     }
 

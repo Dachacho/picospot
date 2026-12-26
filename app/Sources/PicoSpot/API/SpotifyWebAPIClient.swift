@@ -222,11 +222,22 @@ final class SpotifyWebAPIClient: Sendable {
         try await get(Self.albumTracksURL(albumID: albumID, offset: offset, baseURL: baseURL))
     }
 
-    func artistTopTracks(artistID: String) async throws -> [SpotifyTrack] {
-        let response: SpotifyArtistTopTracksResponse = try await get(
-            Self.artistTopTracksURL(artistID: artistID, baseURL: baseURL)
-        )
-        return response.tracks
+    func artistTopTracks(artistID: String, artistName: String? = nil) async throws -> [SpotifyTrack] {
+        do {
+            let response: SpotifyArtistTopTracksResponse = try await get(
+                Self.artistTopTracksURL(artistID: artistID, baseURL: baseURL)
+            )
+            return response.tracks
+        } catch let error as SpotifyAPIError {
+            // 2026 Personal Tier restricts /top-tracks with 403/404; fall back to search.
+            guard case .httpError(let status, _) = error, status == 403 || status == 404 else {
+                throw error
+            }
+            let trimmedName = artistName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !trimmedName.isEmpty else { throw error }
+            let results = try await search(query: "artist:\"\(trimmedName)\"")
+            return results.trackItems
+        }
     }
 
     func artistAlbums(artistID: String, offset: Int = 0) async throws -> Paging<SpotifyAlbum> {

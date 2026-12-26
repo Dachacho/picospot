@@ -425,6 +425,40 @@ private func makeMockSession() -> URLSession {
         #expect(json["uris"] == nil)
     }
 
+    @Test func artistTopTracksFallsBackToSearchOn403() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        MockURLProtocol.reset { request in
+            let url = request.url!
+            if url.path.hasSuffix("/top-tracks") {
+                return (mockResponse(url: url, status: 403), Data(#"{"error":{"status":403}}"#.utf8))
+            }
+            let body = """
+            {"tracks":{"items":[{"id":"t1","uri":"spotify:track:t1","name":"Fallback Track","duration_ms":123000}]}}
+            """
+            return (mockResponse(url: url, status: 200), Data(body.utf8))
+        }
+        defer { MockURLProtocol.reset() }
+
+        let tracks = try await client.artistTopTracks(artistID: "artist-1", artistName: "Daft Punk")
+        #expect(tracks.map(\.uri) == ["spotify:track:t1"])
+
+        let requests = MockURLProtocol.requests
+        #expect(requests.count == 2)
+        #expect(requests[0].url?.path == "/v1/artists/artist-1/top-tracks")
+        #expect(requests[1].url?.path == "/v1/search")
+        let components = try #require(requests[1].url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) })
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(items["q"] == "artist:\"Daft Punk\"")
+        #expect(items["limit"] == "10")
+    }
+
     @Test func searchDecodesAndUsesTrackAlbumArtistTypes() async throws {
         let tokens = makeTokenProvider(
             validToken: { "token" },
