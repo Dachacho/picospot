@@ -422,6 +422,199 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(!closeRequested)
     }
 
+
+    @Test func coverAccentFollowsTheCurrentTrackWithoutReloadingRows() async throws {
+        mockLibrary()
+        let (vc, session) = makeController()
+        let window = makeWindow(for: vc)
+        defer {
+            vc.handlePopoverClosed()
+            window.close()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        let track = EngineTrack(uri: "spotify:track:t", title: "Intro", artist: "The xx",
+                                album: "", artworkURL: "", durationMs: 5_000)
+        let blue = try PicoSpotThemeTests.cover(0x1283D7)
+        let fallback = PicoSpotTheme.fallbackAccent
+        let dock = try #require(vc.view.descendant(NowPlayingView.self))
+        let scrubber = try #require(dock.descendant(TickScrubberView.self))
+        vc.setNowPlayingTrack(track)
+        vc.setNowPlayingArtwork(blue)
+        #expect(dock.accent === fallback)
+        vc.setPlaybackState(.playing, positionMs: 2_000, durationMs: 5_000)
+        vc.setLiked(true)
+        vc.setShuffleRepeat(shuffle: true, repeatMode: .track)
+        vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 1 }
+        vc.view.layoutSubtreeIfNeeded()
+        let table = try #require(vc.view.descendant(NSTableView.self))
+        let row = try #require(table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? TrackRowView)
+        let title = try #require(row.descendant(NSTextField.self) { $0.stringValue == "Intro" })
+        let bars = try #require(row.descendant(PlaybackBarsView.self))
+        let controls = dock.subviews.compactMap { $0 as? QuietSymbolButton }
+            .filter { ["Remove from Liked Songs", "Shuffle: On", "Repeat: Track"].contains($0.toolTip ?? "") }
+        #expect(controls.count == 3)
+        func checkAccent(_ accent: NSColor) {
+            #expect(title.textColor == accent)
+            #expect(bars.barColor === accent)
+            #expect(scrubber.elapsedColor === accent)
+            for button in controls { #expect(button.contentTintColor == accent) }
+        }
+        #expect(dock.accent !== fallback)
+        checkAccent(dock.accent)
+        vc.setNowPlayingArtwork(nil)
+        checkAccent(fallback)
+        vc.setNowPlayingArtwork(blue)
+        let active = dock.accent
+        #expect(active !== fallback)
+        checkAccent(active)
+        #expect(table.view(atColumn: 0, row: 0, makeIfNecessary: false) === row)
+        vc.setPlaybackState(.paused, positionMs: nil, durationMs: 5_000)
+        #expect(dock.accent === active)
+        vc.setPlaybackState(.stopped, positionMs: nil, durationMs: 0)
+        #expect(scrubber.elapsedColor === fallback)
+        vc.setNowPlayingArtwork(blue)
+        #expect(dock.accent === fallback)
+        vc.setPlaybackState(.playing, positionMs: 0, durationMs: 5_000)
+        #expect(dock.accent !== fallback)
+        vc.setNowPlayingTrack(EngineTrack(uri: "spotify:track:new", title: "New", artist: "",
+                                         album: "", artworkURL: "", durationMs: 5_000))
+        #expect(dock.accent === fallback)
+        vc.setNowPlayingTrack(nil)
+        vc.setNowPlayingArtwork(blue)
+        #expect(dock.accent === fallback)
+    }
+
+    @Test func libraryAndPlayerKeepIndependentTargetsAndReleaseRowArt() async throws {
+        let png = try ArtworkCacheTests.makePNGData(width: 240, height: 240)
+        let items = (0..<20).map { index in
+            #"{"track":{"uri":"spotify:track:\#(index)","name":"Title \#(index)","duration_ms":127000,"artists":[{"name":"Band"}],"album":{"name":"LP","images":[{"url":"https://images.example/\#(index)","width":240}]}}}"#
+        }.joined(separator: ",")
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.host == "images.example" { return (response, png) }
+            let body = url.path == "/v1/me/tracks" ? #"{"items":[\#(items)]}"# : #"{"items":[]}"#
+            return (response, Data(body.utf8))
+        }
+        var played: String?
+        let (vc, session) = makeController { actions in
+            actions.onPlayTrack = { track, _, _, _ in played = track.uri }
+        }
+        let window = makeWindow(for: vc)
+        defer {
+            vc.handlePopoverClosed()
+            window.close()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.setNowPlayingTrack(EngineTrack(uri: "spotify:track:1", title: "Title 1", artist: "Band",
+                                         album: "LP", artworkURL: "", durationMs: 127_000))
+        vc.setPlaybackState(.playing, positionMs: 25_000, durationMs: 127_000)
+        vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 20 }
+        vc.view.layoutSubtreeIfNeeded()
+        let table = try #require(vc.view.descendant(NSTableView.self))
+        let dock = try #require(vc.view.descendant(NowPlayingView.self))
+        let scroll = try #require(table.enclosingScrollView)
+        #expect(scroll.frame.height == 6 * TrackRowView.rowHeight)
+        #expect(scroll.frame.minY > dock.frame.maxY)
+        #expect(dock.frame.minY == 0)
+        let first = try #require(table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? TrackRowView)
+        let current = try #require(table.view(atColumn: 0, row: 1, makeIfNecessary: true) as? TrackRowView)
+        try await waitUntil { first.debugThumbnail != nil && current.debugThumbnail != nil }
+        #expect(first.debugThumbnail?.size.width == 80)
+        #expect(first.debugDuration == "2:07")
+        #expect(!first.debugShowsPlayingBars)
+        #expect(current.debugShowsPlayingBars)
+        #expect(current.debugDuration.isEmpty)
+        #expect(vc.debugSelectedRow == 0)
+        #expect(PopoverMockURLProtocol.requests.filter { $0.url?.host == "images.example" }.count < 20)
+        let primary = try #require(dock.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Play" })
+        primary.performClick(nil)
+        #expect(played == "spotify:track:0")
+        #expect(dock.debugTitle == "Title 1")
+
+        vc.handlePopoverClosed()
+        #expect(first.debugThumbnail == nil)
+        #expect(current.debugThumbnail == nil)
+        #expect(primary.isHidden)
+    }
+
+    @Test func footerCommandsFollowSearchSelectionAndRestoreFocus() async throws {
+        mockLibrary()
+        let (vc, session) = makeController()
+        let window = makeWindow(for: vc)
+        defer {
+            vc.handlePopoverClosed()
+            window.close()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.handlePopoverWillShow()
+        vc.debugSetSearchText("Album")
+        try await waitUntil { vc.debugRowCount == 2 }
+        vc.view.layoutSubtreeIfNeeded()
+        let dock = try #require(vc.view.descendant(NowPlayingView.self))
+        let buttons = dock.subviews.compactMap { $0 as? NSButton }
+        let commands = try #require(buttons.first { $0.title == "Actions" })
+        let primary = try #require(buttons.first { $0.title == "Open" })
+        let search = try #require(vc.view.descendant(NSTextField.self) { $0.isEditable && $0.stringValue == "Album" })
+        #expect(search.frame.width > 240)
+        #expect(search.convert(search.bounds, to: vc.view).minY > 428)
+        commands.performClick(nil)
+        #expect(vc.debugIsActionsOpen)
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 53))
+        #expect(!vc.debugIsActionsOpen)
+        #expect(vc.debugSearchHasFocus)
+        #expect(vc.debugSelectedRow == 1)
+        primary.performClick(nil)
+        try await waitUntil { vc.debugIsInAlbumDetail && vc.debugRowCount == 2 }
+        #expect(primary.title == "Play")
+    }
+
+    @Test func compactSeekPreviewsUntilReleaseAndResetsProgressAnchor() throws {
+        mockLibrary()
+        var seeks: [UInt32] = []
+        let (vc, session) = makeController { actions in
+            actions.onSeek = { seeks.append($0) }
+        }
+        let window = makeWindow(for: vc)
+        defer {
+            vc.handlePopoverClosed()
+            window.close()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.handlePopoverWillShow()
+        vc.setNowPlayingTrack(EngineTrack(uri: "spotify:track:a", title: "Track", artist: "Artist",
+                                         album: "", artworkURL: "", durationMs: 120_000))
+        vc.setPlaybackState(.playing, positionMs: 0, durationMs: 120_000)
+        let dock = try #require(vc.view.descendant(NowPlayingView.self))
+        let slider = try #require(dock.descendant(TickScrubberView.self))
+        func mouse(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            let point = slider.convert(NSPoint(x: x, y: slider.bounds.midY), to: nil)
+            return try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                                                   windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                                                   clickCount: 1, pressure: 1))
+        }
+        slider.mouseDown(with: try mouse(.leftMouseDown, x: slider.bounds.maxX))
+        #expect(dock.debugCurrentTimeText == "2:00")
+        slider.mouseDragged(with: try mouse(.leftMouseDragged, x: slider.bounds.midX))
+        vc.setPosition(positionMs: 8_000, durationMs: 120_000)
+        #expect(dock.debugCurrentTimeText == "1:00")
+        #expect(seeks.isEmpty)
+        vc.debugAdvanceClock(by: 10)
+        slider.mouseUp(with: try mouse(.leftMouseUp, x: slider.bounds.midX))
+        #expect(seeks == [60_000])
+        vc.setPlaybackState(.paused, positionMs: nil, durationMs: 120_000)
+        #expect((60_000..<61_000).contains(vc.debugCurrentPositionMs))
+    }
+
     private func mockLibrary() {
         PopoverMockURLProtocol.reset { request in
             let url = request.url!
@@ -1260,14 +1453,14 @@ private final class PopoverTestCounter: @unchecked Sendable {
     // MARK: Pass 2 — visible Shuffle/Repeat
 
     @Test func nowPlayingShowsAndTogglesShuffleAndRepeatControls() {
-        let view = NowPlayingView(frame: NSRect(x: 0, y: 0, width: 340, height: 197))
+        let view = NowPlayingView(frame: NSRect(x: 0, y: 0, width: 340, height: NowPlayingView.height))
         var shuffleToggles = 0
         var repeatCycles = 0
         view.onToggleShuffle = { shuffleToggles += 1 }
         view.onCycleRepeat = { repeatCycles += 1 }
 
-        #expect(view.debugShuffleFrame == NSRect(x: 62, y: 149, width: 30, height: 32))
-        #expect(view.debugRepeatFrame == NSRect(x: 248, y: 149, width: 30, height: 32))
+        #expect(view.debugShuffleFrame == NSRect(x: 8, y: 92, width: 30, height: 30))
+        #expect(view.debugRepeatFrame == NSRect(x: 40, y: 92, width: 30, height: 30))
 
         // Disabled with no track.
         view.debugClickShuffle()
@@ -1571,7 +1764,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
     }
 
     @Test func nowPlayingArtistLabelIsClickableOnlyWithArtistTrack() {
-        let view = NowPlayingView(frame: NSRect(x: 0, y: 0, width: 340, height: 197))
+        let view = NowPlayingView(frame: NSRect(x: 0, y: 0, width: 340, height: NowPlayingView.height))
         var clicks = 0
         view.onClickArtist = { clicks += 1 }
 
@@ -1719,7 +1912,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         vc.debugSetSearchText("playlist")
         try await waitUntil { vc.debugRowCount == 5 }
         #expect(vc.debugRowTitleText(at: 1) == "Playlist 1")
-        #expect(vc.debugRowTrailingText(at: 1) == "1")
+        #expect(vc.debugRowTrailingText(at: 1) == "1 track")
         #expect(vc.debugRowTitleText(at: 4) == "Playlist 4")
         #expect(vc.debugMenu(for: 1).items.map(\.title) == [
             "Open Playlist", "Play Playlist", "Copy Spotify Link",

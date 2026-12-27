@@ -31,7 +31,7 @@ private final class ArtworkMockURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Suite(.serialized) @MainActor struct ArtworkCacheTests {
-    private static func makePNGData(width: Int, height: Int) throws -> Data {
+    static func makePNGData(width: Int, height: Int) throws -> Data {
         let rep = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: width,

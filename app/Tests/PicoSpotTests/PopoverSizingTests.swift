@@ -51,3 +51,41 @@ import Testing
         #expect(fittingSize.height == 480)
     }
 }
+
+@MainActor
+extension NSView {
+    func descendant<V: NSView>(_ type: V.Type, matching predicate: (V) -> Bool = { _ in true }) -> V? {
+        for child in subviews {
+            if let view = child as? V, predicate(view) { return view }
+            if let match = child.descendant(type, matching: predicate) { return match }
+        }
+        return nil
+    }
+}
+
+extension PopoverSizingTests {
+    @Test func setupCopyFitsAndSignInKeepsTheKeySecure() throws {
+        let setup = OnboardingViewController()
+        let view = setup.view
+        let fields = view.subviews.compactMap { $0 as? NSTextField }
+        let hints = fields.filter { $0.stringValue.contains("Premium") || $0.stringValue.contains("play music") }
+        #expect(hints.count == 2)
+        for label in hints {
+            let size = try #require(label.cell).cellSize(forBounds: NSRect(x: 0, y: 0, width: label.bounds.width, height: 500))
+            #expect(size.height <= label.bounds.height)
+            #expect(size.width <= label.bounds.width)
+        }
+        let secure = try #require(view.descendant(NSSecureTextField.self))
+        let submit = try #require(view.descendant(NSButton.self) { $0.keyEquivalent == "\r" })
+        var submissions = 0
+        setup.onSignIn = { _, _ in submissions += 1 }
+        submit.performClick(nil)
+        #expect(submissions == 0)
+        setup.prefillClientID("sample")
+        submit.performClick(nil)
+        #expect(submissions == 1)
+        setup.setBusy(true)
+        #expect(!secure.isEnabled)
+        #expect(!submit.isEnabled)
+    }
+}
