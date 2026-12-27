@@ -292,4 +292,150 @@ struct AppShellTests {
         #expect(message.contains("another app or Siri"))
         #expect(message.contains("menu bar icon"))
     }
+
+    // MARK: - Shuffle persistence across playback starts
+
+    @Test func shufflePersistenceSuppressesTransientFalseUntilRestoreConfirms() {
+        let coordinator = ShufflePersistenceCoordinator(settleWindow: .milliseconds(500))
+
+        coordinator.userDidSetShuffle(true)
+        #expect(coordinator.isShuffleEnabled)
+
+        let token = coordinator.beginPlayback()
+        #expect(token.shouldRestoreShuffle)
+        #expect(coordinator.shouldRestoreShuffle(for: token))
+        #expect(coordinator.hasPendingRestore)
+
+        // Spotify Connect often emits shuffle=false when starting a new play request.
+        #expect(coordinator.reconcileEngineShuffle(false) == nil)
+        #expect(coordinator.isShuffleEnabled)
+
+        coordinator.finishPlaybackRestore(for: token, succeeded: true)
+        // Still suppresses transient false until Soloist confirms shuffle=true (or settle expires).
+        #expect(coordinator.reconcileEngineShuffle(false) == nil)
+
+        // Confirming shuffle=true clears the guard.
+        #expect(coordinator.reconcileEngineShuffle(true) == true)
+        #expect(!coordinator.hasPendingRestore)
+
+        // Subsequent external turn-off (e.g. from another Spotify device) is honored.
+        #expect(coordinator.reconcileEngineShuffle(false) == false)
+        #expect(!coordinator.isShuffleEnabled)
+    }
+
+    @Test func explicitUserShuffleOffCancelsInFlightPlaybackRestore() {
+        let coordinator = ShufflePersistenceCoordinator(settleWindow: .milliseconds(500))
+        coordinator.userDidSetShuffle(true)
+
+        let token = coordinator.beginPlayback()
+        #expect(coordinator.shouldRestoreShuffle(for: token))
+
+        // User explicitly turns shuffle off while play is still in-flight.
+        coordinator.userDidSetShuffle(false)
+        #expect(!coordinator.isShuffleEnabled)
+        #expect(!coordinator.hasPendingRestore)
+        #expect(!coordinator.shouldRestoreShuffle(for: token))
+    }
+
+    @Test func overlappingPlaybacksKeepLatestShuffleGuardActive() {
+        let coordinator = ShufflePersistenceCoordinator(settleWindow: .milliseconds(500))
+        coordinator.userDidSetShuffle(true)
+
+        let first = coordinator.beginPlayback()
+        let second = coordinator.beginPlayback()
+
+        // First playback finishing must not clear the second playback's guard.
+        coordinator.finishPlaybackRestore(for: first, succeeded: false)
+        #expect(coordinator.hasPendingRestore)
+        #expect(coordinator.reconcileEngineShuffle(false) == nil)
+
+        coordinator.finishPlaybackRestore(for: second, succeeded: false)
+        #expect(!coordinator.hasPendingRestore)
+        #expect(coordinator.reconcileEngineShuffle(false) == false)
+    }
+
+    @Test func shufflePersistenceSettleWindowExpiresAutomatically() async throws {
+        let coordinator = ShufflePersistenceCoordinator(settleWindow: .milliseconds(30))
+        coordinator.userDidSetShuffle(true)
+
+        let token = coordinator.beginPlayback()
+        coordinator.finishPlaybackRestore(for: token, succeeded: true)
+        #expect(coordinator.hasPendingRestore)
+
+        try await waitUntil { !coordinator.hasPendingRestore }
+        #expect(coordinator.reconcileEngineShuffle(false) == false)
+    }
+
+    // MARK: - Liked Songs full collection playback & fallback
+
+    @Test func playbackStarterResolvesLikedSongsCollectionURI() async throws {
+        var calls: [String] = []
+        let played = try await PlaybackStarter.playTrackViaWebAPI(
+            trackURI: "spotify:track:abc",
+            contextURI: SpotifyWebAPIClient.likedSongsContextSentinel,
+            fallbackURIs: ["spotify:track:abc", "spotify:track:def"],
+            offsetPosition: 7,
+            resolveCollectionURI: { "spotify:user:alice:collection" },
+            playContextWithURI: { context, offsetURI in
+                calls.append("uri:\(context)#\(offsetURI)")
+            },
+            playContextWithPosition: { context, position in
+                calls.append("pos:\(context)#\(position)")
+            },
+            playURIs: { uris in
+                calls.append("uris:\(uris.count)")
+            }
+        )
+        #expect(played)
+        #expect(calls == ["uri:spotify:user:alice:collection#spotify:track:abc"])
+    }
+
+    @Test func playbackStarterFallsBackFromURIOffsetToPositionToURIs() async throws {
+        enum FakeError: Error { case rejected }
+
+        // 1. URI offset fails -> position offset succeeds.
+        var calls: [String] = []
+        let playedByPos = try await PlaybackStarter.playTrackViaWebAPI(
+            trackURI: "spotify:track:abc",
+            contextURI: SpotifyWebAPIClient.likedSongsContextSentinel,
+            fallbackURIs: ["spotify:track:abc", "spotify:track:def"],
+            offsetPosition: 12,
+            resolveCollectionURI: { "spotify:user:alice:collection" },
+            playContextWithURI: { _, _ in
+                calls.append("uri")
+                throw FakeError.rejected
+            },
+            playContextWithPosition: { context, position in
+                calls.append("pos:\(context)#\(position)")
+            },
+            playURIs: { _ in
+                calls.append("uris")
+            }
+        )
+        #expect(playedByPos)
+        #expect(calls == ["uri", "pos:spotify:user:alice:collection#12"])
+
+        // 2. Both collection attempts fail -> falls back to uris array.
+        calls.removeAll()
+        let playedByURIs = try await PlaybackStarter.playTrackViaWebAPI(
+            trackURI: "spotify:track:abc",
+            contextURI: SpotifyWebAPIClient.likedSongsContextSentinel,
+            fallbackURIs: ["spotify:track:abc", "spotify:track:def"],
+            offsetPosition: 12,
+            resolveCollectionURI: { "spotify:user:alice:collection" },
+            playContextWithURI: { _, _ in
+                calls.append("uri")
+                throw FakeError.rejected
+            },
+            playContextWithPosition: { _, _ in
+                calls.append("pos")
+                throw FakeError.rejected
+            },
+            playURIs: { uris in
+                calls.append("uris:\(uris.joined(separator: ","))")
+            }
+        )
+        #expect(playedByURIs)
+        #expect(calls == ["uri", "pos", "uris:spotify:track:abc,spotify:track:def"])
+    }
 }

@@ -4,7 +4,7 @@ import AppKit
 struct PopoverActions {
     var onSignIn: (String, String) -> Void
     var onCancelSignIn: () -> Void = {}
-    var onPlayTrack: (SpotifyTrack, String?, [String]?, @escaping () -> Void) -> Void
+    var onPlayTrack: (SpotifyTrack, String?, [String]?, Int?, @escaping () -> Void) -> Void
     var onPlayContext: (String) -> Void
     var onPlayPause: () -> Void
     var onPrevious: () -> Void
@@ -2321,6 +2321,29 @@ final class PopoverViewController: NSViewController {
         return uris
     }
 
+    /// Fallback URI batch when shuffle is enabled: keeps the clicked track first
+    /// so playback starts on it, then includes tracks from both after and before
+    /// `index` so tracks near the end of a page still have a full shuffle pool.
+    static func wrappedFallbackURIs(from tracks: [SpotifyTrack], startingAt index: Int, maxCount: Int = 100) -> [String] {
+        guard maxCount > 0, tracks.indices.contains(index) else { return [] }
+        var seen = Set<String>()
+        var uris: [String] = []
+        uris.reserveCapacity(min(maxCount, tracks.count))
+        for track in tracks[index...] {
+            let uri = track.uri
+            guard !uri.isEmpty, seen.insert(uri).inserted else { continue }
+            uris.append(uri)
+            if uris.count == maxCount { return uris }
+        }
+        for track in tracks[..<index] {
+            let uri = track.uri
+            guard !uri.isEmpty, seen.insert(uri).inserted else { continue }
+            uris.append(uri)
+            if uris.count == maxCount { break }
+        }
+        return uris
+    }
+
     private func trackIndex(forRow row: Int) -> Int? {
         guard rows.indices.contains(row), case .track = rows[row] else { return nil }
         return rows[..<row].reduce(0) { count, candidate in
@@ -2336,10 +2359,23 @@ final class PopoverViewController: NSViewController {
             self?.revertOptimisticPlaybackState()
         }
         if let contextURI {
-            actions.onPlayTrack(track, contextURI, nil, onFailure)
+            actions.onPlayTrack(track, contextURI, nil, nil, onFailure)
             return
         }
         let index = trackIndex(forRow: row) ?? 0
+        if !isSearching, albumDetail == nil, artistDetail == nil, playlistDetail == nil, libraryDestination == .liked {
+            let fallbackURIs = shuffleOn
+                ? Self.wrappedFallbackURIs(from: likedTracks, startingAt: index)
+                : Self.continuationURIs(from: likedTracks, startingAt: index)
+            actions.onPlayTrack(
+                track,
+                SpotifyWebAPIClient.likedSongsContextSentinel,
+                fallbackURIs,
+                index,
+                onFailure
+            )
+            return
+        }
         let tracks: [SpotifyTrack]
         if isSearching {
             tracks = rows.compactMap { entry -> SpotifyTrack? in
@@ -2362,7 +2398,7 @@ final class PopoverViewController: NSViewController {
                 tracks = []
             }
         }
-        actions.onPlayTrack(track, nil, Self.continuationURIs(from: tracks, startingAt: index), onFailure)
+        actions.onPlayTrack(track, nil, Self.continuationURIs(from: tracks, startingAt: index), nil, onFailure)
     }
 
     private func activateRow(_ row: Int) {
