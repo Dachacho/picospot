@@ -1,25 +1,30 @@
 import AppKit
 
-/// Custom NSTableRowView that draws the neutral 322×35 rounded-5 selection pill
-/// (and faint hover fill) specified in DESIGN.md instead of the default blue selection.
+/// Keyboard focus stays neutral, even when the selected track is playing.
 @MainActor
-final class MinimalTableRowView: NSTableRowView {
+final class LibraryTableRowView: NSTableRowView {
     private var isHovered = false
     private var trackingAreaRef: NSTrackingArea?
     var isSelectableRow = true
 
+    private var highlight: NSBezierPath {
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 8, dy: 1), xRadius: 8, yRadius: 8)
+    }
+
     override func drawSelection(in dirtyRect: NSRect) {
         guard isSelected, isSelectableRow else { return }
-        let pill = NSRect(x: 9, y: 1, width: max(0, bounds.width - 18), height: max(0, bounds.height - 2))
+        let path = highlight
         PicoSpotTheme.selectionFill.setFill()
-        NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5).fill()
+        path.fill()
+        PicoSpotTheme.innerRim.setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
         guard isHovered, !isSelected, isSelectableRow else { return }
-        let pill = NSRect(x: 9, y: 1, width: max(0, bounds.width - 18), height: max(0, bounds.height - 2))
         PicoSpotTheme.hoverFill.setFill()
-        NSBezierPath(roundedRect: pill, xRadius: 5, yRadius: 5).fill()
+        highlight.fill()
     }
 
     override func updateTrackingAreas() {
@@ -57,174 +62,161 @@ final class MinimalTableRowView: NSTableRowView {
     }
 }
 
-/// Text-only 37 pt row view matching DESIGN.md:
-/// - Numbered track row: 01..99 (grows for 100+) or orange 4-bar mark when active, title, trailing artist (<=131 pt).
-/// - Playlist / search row: title at x 19 (or orange bars if playing), right-aligned trailing metadata/count.
-/// - Back row: chevron.left + playlist name.
+/// A reused cell owns only its current thumbnail. No images are attached to the list model.
 @MainActor
 final class TrackRowView: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("TrackRowView")
+    static let rowHeight: CGFloat = 48
 
     enum Style {
-        case numberedTrack(index: Int, isCurrentTrack: Bool, isPlaying: Bool)
-        case unnumberedTrack(isCurrentTrack: Bool, isPlaying: Bool)
+        case track(durationMs: Int, accent: NSColor?, isPlaying: Bool)
         case playlist(trackCount: Int?)
-        case searchItem(trailing: String)
-        case back(playlistName: String)
+        case album
+        case artist
+        case back
     }
 
-    private let indexLabel = NSTextField(labelWithString: "")
-    private let playingBars = PlaybackBarsView()
-    private let backChevron = NSImageView()
+    private let cover = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
-    private let trailingLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let durationLabel = NSTextField(labelWithString: "")
+    private let playingBars = PlaybackBarsView()
+    private let chevron = NSImageView()
+    private var artworkTask: Task<Void, Never>?
+    private var isBack = false
 
-    private var titleLeadingConstraint: NSLayoutConstraint!
-    private var trailingWidthMaxConstraint: NSLayoutConstraint!
+    override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        setupViews()
-    }
+        cover.wantsLayer = true
+        cover.layer?.masksToBounds = true
+        cover.layer?.cornerCurve = .continuous
+        cover.layer?.borderWidth = 0.5
+        cover.setAccessibilityElement(false)
 
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-        setupViews()
-    }
-
-    private func setupViews() {
-        indexLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        indexLabel.textColor = PicoSpotTheme.tertiaryText
-        indexLabel.alignment = .left
-        indexLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        playingBars.barColor = PicoSpotTheme.playheadAccent
-        playingBars.isHidden = true
-        playingBars.translatesAutoresizingMaskIntoConstraints = false
-
-        backChevron.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
-        backChevron.contentTintColor = PicoSpotTheme.secondaryText
-        backChevron.isHidden = true
-        backChevron.translatesAutoresizingMaskIntoConstraints = false
-
-        titleLabel.font = .systemFont(ofSize: 13.2, weight: .regular)
-        titleLabel.textColor = PicoSpotTheme.primaryInk
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.maximumNumberOfLines = 1
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        trailingLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        trailingLabel.textColor = PicoSpotTheme.secondaryText
-        trailingLabel.alignment = .right
-        trailingLabel.lineBreakMode = .byTruncatingTail
-        trailingLabel.maximumNumberOfLines = 1
-        trailingLabel.setContentHuggingPriority(.required, for: .horizontal)
-        trailingLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        trailingLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(indexLabel)
-        addSubview(playingBars)
-        addSubview(backChevron)
-        addSubview(titleLabel)
-        addSubview(trailingLabel)
-
-        titleLeadingConstraint = titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 47)
-        trailingWidthMaxConstraint = trailingLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 131)
-
-        NSLayoutConstraint.activate([
-            indexLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 19),
-            indexLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            playingBars.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 19),
-            playingBars.centerYAnchor.constraint(equalTo: centerYAnchor),
-            playingBars.widthAnchor.constraint(equalToConstant: 14),
-            playingBars.heightAnchor.constraint(equalToConstant: 14),
-
-            backChevron.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 19),
-            backChevron.centerYAnchor.constraint(equalTo: centerYAnchor),
-            backChevron.widthAnchor.constraint(equalToConstant: 12),
-            backChevron.heightAnchor.constraint(equalToConstant: 14),
-
-            titleLeadingConstraint,
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingLabel.leadingAnchor, constant: -10),
-
-            trailingLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            trailingLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            trailingWidthMaxConstraint,
-        ])
-    }
-
-    func configure(title: String, trailing: String, style: Style) {
-        indexLabel.isHidden = true
-        playingBars.isHidden = true
-        backChevron.isHidden = true
-        titleLabel.font = .systemFont(ofSize: 13.2, weight: .regular)
-        titleLabel.textColor = PicoSpotTheme.primaryInk
-        trailingLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        trailingLabel.textColor = PicoSpotTheme.secondaryText
-
-        switch style {
-        case .numberedTrack(let index, let isCurrentTrack, let isPlaying):
-            if isCurrentTrack {
-                playingBars.isHidden = false
-                playingBars.isExpanded = isPlaying
-                titleLeadingConstraint.constant = 47
-            } else {
-                indexLabel.isHidden = false
-                let formatted = index < 100 ? String(format: "%02d", index) : "\(index)"
-                indexLabel.stringValue = formatted
-                // Allow index column to grow cleanly for 3-digit (100+) playlists.
-                titleLeadingConstraint.constant = index >= 100 ? 54 : 47
-            }
-            titleLabel.stringValue = title
-            trailingLabel.stringValue = trailing
-
-        case .unnumberedTrack(let isCurrentTrack, let isPlaying):
-            if isCurrentTrack {
-                playingBars.isHidden = false
-                playingBars.isExpanded = isPlaying
-                titleLeadingConstraint.constant = 41
-            } else {
-                titleLeadingConstraint.constant = 19
-            }
-            titleLabel.stringValue = title
-            trailingLabel.stringValue = trailing
-
-        case .playlist(let trackCount):
-            titleLeadingConstraint.constant = 19
-            titleLabel.stringValue = title
-            trailingLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-            trailingLabel.textColor = PicoSpotTheme.tertiaryText
-            if let trackCount {
-                trailingLabel.stringValue = "\(trackCount)"
-            } else {
-                trailingLabel.stringValue = ""
-            }
-
-        case .searchItem(let trailingText):
-            titleLeadingConstraint.constant = 19
-            titleLabel.stringValue = title
-            trailingLabel.stringValue = trailingText
-
-        case .back(let playlistName):
-            backChevron.isHidden = false
-            titleLeadingConstraint.constant = 36
-            titleLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-            titleLabel.textColor = PicoSpotTheme.secondaryText
-            titleLabel.stringValue = playlistName
-            trailingLabel.stringValue = ""
+        for label in [titleLabel, subtitleLabel, durationLabel] {
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
         }
+        subtitleLabel.font = .systemFont(ofSize: 11.5)
+        subtitleLabel.textColor = PicoSpotTheme.secondaryText
+        durationLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        durationLabel.textColor = PicoSpotTheme.tertiaryText
+        durationLabel.alignment = .right
+        chevron.contentTintColor = PicoSpotTheme.tertiaryText
+        for subview in [cover, titleLabel, subtitleLabel, durationLabel, playingBars, chevron] {
+            addSubview(subview)
+        }
+        updateCoverColors()
+    }
 
-        titleLabel.toolTip = title.isEmpty ? nil : title
-        trailingLabel.toolTip = trailingLabel.stringValue.isEmpty ? nil : trailingLabel.stringValue
-        setAccessibilityLabel(trailingLabel.stringValue.isEmpty ? title : "\(title), \(trailingLabel.stringValue)")
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateCoverColors()
+    }
+
+    private func updateCoverColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            cover.layer?.backgroundColor = PicoSpotTheme.coverPlaceholderFill.cgColor
+            cover.layer?.borderColor = PicoSpotTheme.coverInnerEdge.cgColor
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let mid = bounds.midY
+        let leading: CGFloat = isBack ? 34 : 58
+        let trailing: CGFloat = isBack ? 17 : (durationLabel.isHidden ? 40 : 65)
+        let width = max(0, bounds.width - leading - trailing)
+        cover.frame = NSRect(x: 16, y: mid - 16, width: 32, height: 32)
+        titleLabel.frame = NSRect(x: leading, y: mid - (subtitleLabel.isHidden ? 8 : 16), width: width, height: 17)
+        subtitleLabel.frame = NSRect(x: leading, y: mid + 1, width: width, height: 16)
+        durationLabel.frame = NSRect(x: bounds.width - 60, y: mid - 7, width: 44, height: 16)
+        playingBars.frame = NSRect(x: bounds.width - 33, y: mid - 7, width: 14, height: 14)
+        chevron.frame = NSRect(x: isBack ? 16 : bounds.width - 29, y: mid - 7, width: 12, height: 14)
+    }
+
+    func configure(title: String, subtitle: String, style: Style, artworkURL: URL?, cache: ArtworkCache) {
+        resetContent()
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 13.25, weight: .regular)
+        titleLabel.textColor = PicoSpotTheme.primaryInk
+        subtitleLabel.stringValue = subtitle
+        var symbol = "music.note"
+        var state = ""
+        cover.layer?.cornerRadius = 5
+        switch style {
+        case let .track(durationMs, accent, isPlaying):
+            if let accent {
+                titleLabel.font = .systemFont(ofSize: 13.25, weight: .medium)
+                playingBars.isHidden = false
+                updatePlaybackAccent(accent)
+                playingBars.isExpanded = isPlaying
+                state = isPlaying ? "Playing" : "Paused"
+            } else if durationMs > 0 {
+                durationLabel.stringValue = NowPlayingView.formatTime(UInt32(clamping: durationMs))
+                durationLabel.isHidden = false
+            }
+        case .playlist(let count):
+            symbol = "music.note.list"
+            subtitleLabel.stringValue = count.map { $0 == 1 ? "1 track" : "\($0) tracks" } ?? "Playlist"
+            chevron.isHidden = false
+        case .artist:
+            symbol = "person.fill"
+            cover.layer?.cornerRadius = 16
+            chevron.isHidden = false
+        case .album:
+            symbol = "opticaldisc"
+            chevron.isHidden = false
+        case .back:
+            isBack = true
+            cover.isHidden = true
+            chevron.isHidden = false
+            titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+            titleLabel.textColor = PicoSpotTheme.secondaryText
+            state = "Back"
+        }
+        if !chevron.isHidden {
+            chevron.image = NSImage(systemSymbolName: isBack ? "chevron.left" : "chevron.right", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
+        }
+        subtitleLabel.isHidden = subtitleLabel.stringValue.isEmpty
+        let description = [title, subtitleLabel.stringValue, durationLabel.stringValue, state]
+            .filter { !$0.isEmpty }.joined(separator: ", ")
+        toolTip = description
+        setAccessibilityLabel(description)
+        needsLayout = true
+
+        guard !isBack else { return }
+        cover.imageScaling = .scaleNone
+        cover.contentTintColor = PicoSpotTheme.tertiaryText
+        cover.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        guard let artworkURL else { return }
+        artworkTask = Task { [weak self] in
+            guard !Task.isCancelled,
+                  let image = await cache.image(for: artworkURL, maxPixelSize: 80),
+                  !Task.isCancelled, let self else { return }
+            cover.contentTintColor = nil
+            cover.imageScaling = .scaleProportionallyUpOrDown
+            cover.image = image
+        }
+    }
+
+    func updatePlaybackAccent(_ color: NSColor) {
+        guard !playingBars.isHidden else { return }
+        titleLabel.textColor = color
+        playingBars.barColor = color
     }
 
     var debugTitleText: String { titleLabel.stringValue }
-    var debugTrailingText: String { trailingLabel.stringValue }
+    var debugTrailingText: String { subtitleLabel.stringValue }
+    var debugDuration: String { durationLabel.stringValue }
+    var debugShowsPlayingBars: Bool { !playingBars.isHidden }
+    var debugThumbnail: NSImage? { cover.imageScaling == .scaleNone ? nil : cover.image }
 
     override func prepareForReuse() {
         super.prepareForReuse()
@@ -232,11 +224,22 @@ final class TrackRowView: NSTableCellView {
     }
 
     func resetContent() {
-        indexLabel.stringValue = ""
-        indexLabel.isHidden = true
+        artworkTask?.cancel()
+        artworkTask = nil
+        cover.image = nil
+        cover.isHidden = false
+        if !playingBars.isHidden {
+            titleLabel.textColor = PicoSpotTheme.primaryInk
+            playingBars.barColor = PicoSpotTheme.fallbackAccent
+        }
         playingBars.isHidden = true
-        backChevron.isHidden = true
+        chevron.isHidden = true
+        isBack = false
+        durationLabel.isHidden = true
+        durationLabel.stringValue = ""
         titleLabel.stringValue = ""
-        trailingLabel.stringValue = ""
+        subtitleLabel.stringValue = ""
+        toolTip = nil
+        setAccessibilityLabel(nil)
     }
 }

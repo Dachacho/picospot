@@ -1,6 +1,6 @@
 import AppKit
 
-/// Raycast-style Actions (`⌘K`) overlay anchored beneath the header at (77, 51).
+/// Command panel anchored above the footer.
 @MainActor
 final class ActionsPanelView: NSView {
     enum Command: Int, CaseIterable {
@@ -21,10 +21,10 @@ final class ActionsPanelView: NSView {
     var onOpenAppMenu: (() -> Void)?
 
     private let panelWidth: CGFloat = 252
-    private let panelOrigin = NSPoint(x: 77, y: 51)
+    private let panelOrigin = NSPoint(x: 77, y: 161)
     private let panelHeight: CGFloat = 274 // header (40) + 6 × 37 rows + bottom pad (12)
 
-    private let panelView = NSView()
+    private let panelView = CommandSurface()
     private let headerTitleLabel = NSTextField(labelWithString: "Not Playing")
     private let cmdKeycap = KeycapView(text: "⌘")
     private let kKeycap = KeycapView(text: "K")
@@ -56,8 +56,9 @@ final class ActionsPanelView: NSView {
         wantsLayer = true
 
         panelView.wantsLayer = true
-        panelView.layer?.cornerRadius = 13
-        panelView.layer?.borderWidth = 0.75
+        panelView.layer?.cornerRadius = 12
+        panelView.layer?.cornerCurve = .continuous
+        panelView.layer?.borderWidth = 0.5
         panelView.shadow = {
             let s = NSShadow()
             s.shadowOffset = NSSize(width: 0, height: -7)
@@ -311,6 +312,11 @@ final class ActionsPanelView: NSView {
 }
 
 @MainActor
+private final class CommandSurface: NSView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor
 private final class ActionRowView: NSView {
     var onClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
@@ -344,7 +350,7 @@ private final class ActionRowView: NSView {
         titleLabel.textColor = PicoSpotTheme.primaryInk
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
-        titleLabel.frame = NSRect(x: 40, y: 9, width: 150, height: 17)
+        titleLabel.frame = NSRect(x: 40, y: 9, width: 171, height: 17)
         addSubview(titleLabel)
 
         trailingLabel.font = .systemFont(ofSize: 12, weight: .regular)
@@ -380,7 +386,7 @@ private final class ActionRowView: NSView {
         if let symbol {
             iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
                 .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 13, weight: .regular))
-            iconView.contentTintColor = enabled ? PicoSpotTheme.primaryInk : PicoSpotTheme.tertiaryText
+            iconView.contentTintColor = enabled ? PicoSpotTheme.secondaryControlInk : PicoSpotTheme.tertiaryText
         }
         titleLabel.stringValue = title
         titleLabel.textColor = enabled ? PicoSpotTheme.primaryInk : PicoSpotTheme.tertiaryText

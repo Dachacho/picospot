@@ -10,11 +10,11 @@ final class OnboardingViewController: NSViewController {
     private let wordmarkLabel = NSTextField(labelWithString: "picospot")
 
     private let titleLabel = NSTextField(labelWithString: "Connect PicoSpot")
-    private let subtitleLabel = NSTextField(wrappingLabelWithString: "Requires Spotify Premium and a Spotify Developer app.")
+    private let subtitleLabel = NSTextField(wrappingLabelWithString: "You need Spotify Premium and a developer app.")
     private let dashboardButton = NSButton(title: "Open Spotify Dashboard", target: nil, action: nil)
 
     private let redirectHeading = NSTextField(labelWithString: "Redirect URI")
-    private let redirectBox = NSView()
+    private let redirectBox = SetupFieldBackground()
     private let redirectLabel = NSTextField(labelWithString: OAuthPKCEClient.redirectURI)
     private let copyButton = NSButton(title: "Copy", target: nil, action: nil)
 
@@ -23,10 +23,10 @@ final class OnboardingViewController: NSViewController {
 
     private let soloistKeyHeading = NSTextField(labelWithString: "Soloist API Key")
     private let soloistKeyField = NSSecureTextField()
-    private let soloistHintLabel = NSTextField(labelWithString: "From Spotify Developer Dashboard — enables native playback.")
+    private let soloistHintLabel = NSTextField(labelWithString: "Add a key to play music directly on this Mac.")
 
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
-    private let signInButton = NSButton(title: "Sign in with Spotify", target: nil, action: nil)
+    private let signInButton = SignInButton(title: "Sign in with Spotify", target: nil, action: nil)
 
     private var isBusy = false
 
@@ -36,8 +36,8 @@ final class OnboardingViewController: NSViewController {
         self.view = root
 
         // Top wordmark header (center y 23)
-        headerBars.barColor = PicoSpotTheme.primaryInk
-        headerBars.isExpanded = false
+        headerBars.barColor = PicoSpotTheme.fallbackAccent
+        headerBars.isExpanded = true
         headerBars.frame = NSRect(x: 19, y: 16, width: 14, height: 14)
         root.addSubview(headerBars)
 
@@ -48,7 +48,7 @@ final class OnboardingViewController: NSViewController {
         root.addSubview(wordmarkLabel)
 
         // y 56..124: Connect PicoSpot + explanation + Open Spotify Dashboard
-        titleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 20, weight: .semibold)
         titleLabel.textColor = PicoSpotTheme.primaryInk
         titleLabel.frame = NSRect(x: 19, y: 56, width: 302, height: 24)
         root.addSubview(titleLabel)
@@ -58,11 +58,16 @@ final class OnboardingViewController: NSViewController {
         subtitleLabel.frame = NSRect(x: 19, y: 82, width: 302, height: 18)
         root.addSubview(subtitleLabel)
 
-        dashboardButton.bezelStyle = .rounded
-        dashboardButton.controlSize = .small
+        dashboardButton.isBordered = false
+        dashboardButton.alignment = .left
+        dashboardButton.attributedTitle = NSAttributedString(
+            string: "Open Spotify Dashboard ↗",
+            attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                         .foregroundColor: PicoSpotTheme.fallbackAccent]
+        )
         dashboardButton.target = self
         dashboardButton.action = #selector(openDashboard)
-        dashboardButton.frame = NSRect(x: 19, y: 103, width: 158, height: 22)
+        dashboardButton.frame = NSRect(x: 20, y: 100, width: 199, height: 22)
         root.addSubview(dashboardButton)
 
         // y 136..192: Redirect URI + copy
@@ -71,9 +76,6 @@ final class OnboardingViewController: NSViewController {
         redirectHeading.frame = NSRect(x: 19, y: 136, width: 302, height: 15)
         root.addSubview(redirectHeading)
 
-        redirectBox.wantsLayer = true
-        redirectBox.layer?.cornerRadius = 6
-        redirectBox.layer?.borderWidth = 0.7
         redirectBox.frame = NSRect(x: 19, y: 155, width: 302, height: 32)
         root.addSubview(redirectBox)
 
@@ -83,7 +85,8 @@ final class OnboardingViewController: NSViewController {
         redirectLabel.frame = NSRect(x: 10, y: 8, width: 222, height: 16)
         redirectBox.addSubview(redirectLabel)
 
-        copyButton.bezelStyle = .rounded
+        copyButton.isBordered = false
+        copyButton.contentTintColor = PicoSpotTheme.fallbackAccent
         copyButton.controlSize = .small
         copyButton.target = self
         copyButton.action = #selector(copyRedirectURI)
@@ -96,58 +99,55 @@ final class OnboardingViewController: NSViewController {
         clientIDHeading.frame = NSRect(x: 19, y: 204, width: 302, height: 15)
         root.addSubview(clientIDHeading)
 
-        configureField(clientIDField, placeholder: "Paste Spotify Developer Client ID", y: 223)
-        root.addSubview(clientIDField)
+        addField(clientIDField, label: clientIDHeading, placeholder: "Paste your client ID", y: 223)
 
         soloistKeyHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
         soloistKeyHeading.textColor = PicoSpotTheme.secondaryText
         soloistKeyHeading.frame = NSRect(x: 19, y: 267, width: 302, height: 15)
         root.addSubview(soloistKeyHeading)
 
-        configureField(soloistKeyField, placeholder: "Optional — add now or later", y: 286)
-        root.addSubview(soloistKeyField)
+        addField(soloistKeyField, label: soloistKeyHeading, placeholder: "Optional for sign-in", y: 286)
 
         soloistHintLabel.font = .systemFont(ofSize: 11, weight: .regular)
         soloistHintLabel.textColor = PicoSpotTheme.tertiaryText
         soloistHintLabel.frame = NSRect(x: 19, y: 321, width: 302, height: 15)
         root.addSubview(soloistHintLabel)
 
-        // y 344..398: Reserved 2 lines for validation or connection status
+        // Reserve three lines so a missing-engine message fits.
         statusLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
         statusLabel.textColor = .systemRed
         statusLabel.alignment = .left
-        statusLabel.maximumNumberOfLines = 2
+        statusLabel.maximumNumberOfLines = 3
         statusLabel.isHidden = true
-        statusLabel.frame = NSRect(x: 19, y: 348, width: 302, height: 42)
+        statusLabel.frame = NSRect(x: 19, y: 348, width: 302, height: 48)
         root.addSubview(statusLabel)
 
         // y 412..450: Primary Sign in with Spotify button
-        signInButton.bezelStyle = .rounded
-        signInButton.controlSize = .large
+        signInButton.isBordered = false
         signInButton.keyEquivalent = "\r"
         signInButton.target = self
         signInButton.action = #selector(submit)
-        signInButton.frame = NSRect(x: 19, y: 414, width: 302, height: 34)
+        signInButton.frame = NSRect(x: 19, y: 412, width: 302, height: 38)
         root.addSubview(signInButton)
-
-        updateAppearanceColors()
     }
 
-    private func configureField(_ field: NSTextField, placeholder: String, y: CGFloat) {
-        field.placeholderString = placeholder
-        field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        field.controlSize = .regular
-        field.bezelStyle = .roundedBezel
+    private func addField(_ field: NSTextField, label: NSTextField, placeholder: String, y: CGFloat) {
+        let box = SetupFieldBackground(frame: NSRect(x: 19, y: y, width: 302, height: 32))
+        view.addSubview(box)
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.usesSingleLineMode = true
+        field.font = .systemFont(ofSize: 12.5)
+        field.textColor = PicoSpotTheme.primaryInk
+        field.placeholderAttributedString = NSAttributedString(
+            string: placeholder, attributes: [.foregroundColor: PicoSpotTheme.tertiaryText]
+        )
+        field.setAccessibilityLabel(label.stringValue)
         field.target = self
         field.action = #selector(submit)
-        field.frame = NSRect(x: 19, y: y, width: 302, height: 30)
-    }
-
-    private func updateAppearanceColors() {
-        view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.redirectBox.layer?.backgroundColor = PicoSpotTheme.fieldFill.cgColor
-            self.redirectBox.layer?.borderColor = PicoSpotTheme.subtleBorder.cgColor
-        }
+        field.frame = NSRect(x: 10, y: 7, width: 282, height: 18)
+        box.addSubview(field)
     }
 
     func setBusy(_ busy: Bool, message: String? = nil) {
@@ -222,4 +222,38 @@ final class OnboardingViewController: NSViewController {
 
 private final class FlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+private final class SetupFieldBackground: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: 7, yRadius: 7)
+        PicoSpotTheme.fieldFill.setFill()
+        path.fill()
+        PicoSpotTheme.subtleBorder.setStroke()
+        path.lineWidth = 0.5
+        path.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let field = subviews.first(where: { ($0 as? NSTextField)?.isEditable == true }) {
+            window?.makeFirstResponder(field)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+}
+
+private final class SignInButton: NSButton {
+    override func draw(_ dirtyRect: NSRect) {
+        let fill = isHighlighted ? PicoSpotTheme.secondaryControlInk : PicoSpotTheme.primaryInk
+        (isEnabled ? fill : PicoSpotTheme.secondaryText).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: PicoSpotTheme.solidSurface
+        ]
+        let size = title.size(withAttributes: attributes)
+        (title as NSString).draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2),
+                                 withAttributes: attributes)
+    }
 }

@@ -51,10 +51,10 @@ func makeIcon(size: Int) -> CGImage? {
     ctx.scaleBy(x: scale, y: scale)
     ctx.setShouldAntialias(true)
 
-    let tileColor = CGColor(colorSpace: colorSpace, components: [0x14 / 255.0, 0x14 / 255.0, 0x14 / 255.0, 1.0])!
+    let tileColor = CGColor(colorSpace: colorSpace, components: [0x12 / 255.0, 0x12 / 255.0, 0x12 / 255.0, 1.0])!
     let borderColor = CGColor(colorSpace: colorSpace, components: [1.0, 1.0, 1.0, 0.10])!
-    let lightBar = CGColor(colorSpace: colorSpace, components: [0xF5 / 255.0, 0xF5 / 255.0, 0xF4 / 255.0, 1.0])!
-    let accentBar = CGColor(colorSpace: colorSpace, components: [0xFF / 255.0, 0x96 / 255.0, 0x65 / 255.0, 1.0])!
+    let lightBar = CGColor(colorSpace: colorSpace, components: [0xF1 / 255.0, 0xF1 / 255.0, 0xF4 / 255.0, 1.0])!
+    let accentBar = CGColor(colorSpace: colorSpace, components: [0xFF / 255.0, 0x94 / 255.0, 0x5E / 255.0, 1.0])!
 
     let tileRect = CGRect(x: 72, y: 72, width: 880, height: 880)
     ctx.setFillColor(tileColor)

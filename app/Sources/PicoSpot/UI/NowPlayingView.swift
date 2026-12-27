@@ -1,10 +1,10 @@
 import AppKit
 
-/// Top playback region (340 × 197 pt) matching DESIGN.md:
-/// header wordmark + Actions ⌘K, 52×52 cover, single-line metadata + neutral heart,
-/// 71-tick precision scrubber with orange playhead, mono timestamps, and quiet transport.
+/// Fixed player and command footer below the scrolling results.
 @MainActor
 final class NowPlayingView: NSView {
+    static let height: CGFloat = 126
+
     var onPlayPause: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onNext: (() -> Void)?
@@ -14,11 +14,18 @@ final class NowPlayingView: NSView {
     var onCycleRepeat: (() -> Void)?
     var onClickArtist: (() -> Void)?
     var onOpenActions: (() -> Void)?
+    var onOpenDevices: (() -> Void)?
+    var onActivateSelection: (() -> Void)?
 
-    // Header
-    private let headerBars = PlaybackBarsView()
-    private let wordmarkLabel = NSTextField(labelWithString: "picospot")
-    private let actionsTrigger = ActionsHeaderButton()
+    private let actionsTrigger = ShortcutButton(title: "Actions", keys: ["⌘", "K"])
+    private let primaryTrigger = ShortcutButton(title: "", keys: ["↵"])
+    private let devicesButton = QuietSymbolButton()
+    var accent = PicoSpotTheme.fallbackAccent {
+        didSet {
+            scrubber.elapsedColor = accent
+            updateActiveTints()
+        }
+    }
 
     // Cover & Metadata
     private let coverContainer = NSView()
@@ -38,9 +45,6 @@ final class NowPlayingView: NSView {
     private let playPauseButton = QuietSymbolButton()
     private let nextButton = QuietSymbolButton()
     private let repeatButton = QuietSymbolButton()
-
-    // Divider
-    private let divider = HairlineView()
 
     private var hasTrack = false
     private var durationMs: UInt32 = 0
@@ -69,143 +73,133 @@ final class NowPlayingView: NSView {
 
     private func setupViews() {
         wantsLayer = true
-
-        // Header (center y = 23)
-        headerBars.barColor = PicoSpotTheme.primaryInk
-        headerBars.isExpanded = false
-        headerBars.frame = NSRect(x: 19, y: 16, width: 14, height: 14)
-        addSubview(headerBars)
-
-        wordmarkLabel.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-        wordmarkLabel.textColor = PicoSpotTheme.primaryInk
-        wordmarkLabel.setAccessibilityLabel("PicoSpot")
-        wordmarkLabel.frame = NSRect(x: 40, y: 15, width: 120, height: 17)
-        addSubview(wordmarkLabel)
-
-        actionsTrigger.frame = NSRect(x: 219, y: 7, width: 112, height: 32)
-        actionsTrigger.onClick = { [weak self] in self?.onOpenActions?() }
-        actionsTrigger.toolTip = "Actions (⌘K)"
-        addSubview(actionsTrigger)
-
-        // Cover (x 19, y 56, 52×52, radius 4, fine inner edge)
         coverContainer.wantsLayer = true
-        coverContainer.layer?.cornerRadius = 4
+        coverContainer.layer?.cornerRadius = 7
+        coverContainer.layer?.cornerCurve = .continuous
         coverContainer.layer?.masksToBounds = true
-        coverContainer.layer?.borderWidth = 0.7
-        coverContainer.frame = NSRect(x: 19, y: 56, width: 52, height: 52)
+        coverContainer.layer?.borderWidth = 0.5
+        coverContainer.frame = NSRect(x: 16, y: 13, width: 40, height: 40)
         addSubview(coverContainer)
 
-        artworkView.imageScaling = .scaleProportionallyUpOrDown
         artworkView.imageFrameStyle = .none
         artworkView.frame = coverContainer.bounds
         artworkView.autoresizingMask = [.width, .height]
         coverContainer.addSubview(artworkView)
 
-        // Metadata (x 86, title y 72, artist y 94, 192 pt width)
-        titleLabel.font = .systemFont(ofSize: 18, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         titleLabel.textColor = PicoSpotTheme.primaryInk
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.maximumNumberOfLines = 1
-        titleLabel.frame = NSRect(x: 86, y: 60, width: 192, height: 24)
-        addSubview(titleLabel)
-
-        artistLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        titleLabel.frame = NSRect(x: 65, y: 15, width: 121, height: 19)
+        artistLabel.font = .systemFont(ofSize: 12)
         artistLabel.textColor = PicoSpotTheme.secondaryText
-        artistLabel.lineBreakMode = .byTruncatingTail
-        artistLabel.maximumNumberOfLines = 1
-        artistLabel.frame = NSRect(x: 86, y: 86, width: 192, height: 17)
+        artistLabel.frame = NSRect(x: 65, y: 34, width: 121, height: 17)
         artistLabel.onClick = { [weak self] in self?.onClickArtist?() }
-        addSubview(artistLabel)
+        for label in [titleLabel, artistLabel] {
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            addSubview(label)
+        }
 
-        // Heart centered at (310, 81) in 36×36 target
-        heartButton.frame = NSRect(x: 292, y: 63, width: 36, height: 36)
-        heartButton.cornerRadius = 8
-        heartButton.target = self
-        heartButton.action = #selector(heartPressed)
-        heartButton.toolTip = "Like song"
-        addSubview(heartButton)
+        func button(_ control: QuietSymbolButton, x: CGFloat, y: CGFloat = 33, size: CGFloat = 30,
+                    action: Selector, hint: String) {
+            control.frame = NSRect(x: x - size / 2, y: y - size / 2, width: size, height: size)
+            control.target = self
+            control.action = action
+            control.toolTip = hint
+            addSubview(control)
+        }
 
-        // Timeline (x 19..321, center y 131)
-        scrubber.frame = NSRect(x: 19, y: 122, width: 302, height: 18)
+        button(heartButton, x: 203, action: #selector(heartPressed), hint: "Like song")
+        button(previousButton, x: 237, action: #selector(previousPressed), hint: "Previous (⌘[)")
+        previousButton.setSymbol("backward.fill", pointSize: 13, accessibility: "Previous track")
+        previousButton.normalTint = PicoSpotTheme.secondaryControlInk
+
+        button(playPauseButton, x: 273, size: 32, action: #selector(playPausePressed), hint: "Play / Pause")
+        playPauseButton.cornerRadius = 16
+        playPauseButton.normalTint = PicoSpotTheme.solidSurface
+        playPauseButton.hoverFillColor = PicoSpotTheme.secondaryControlInk
+        playPauseButton.pressedFillColor = PicoSpotTheme.secondaryText
+
+        button(nextButton, x: 309, action: #selector(nextPressed), hint: "Next (⌘])")
+        nextButton.setSymbol("forward.fill", pointSize: 13, accessibility: "Next track")
+        nextButton.normalTint = PicoSpotTheme.secondaryControlInk
+
+        scrubber.frame = NSRect(x: 57, y: 59, width: 226, height: 20)
         scrubber.onPreviewFraction = { [weak self] fraction in
             guard let self, self.durationMs > 0 else { return }
-            let previewMs = UInt32(round(Double(self.durationMs) * fraction))
-            self.currentTimeLabel.stringValue = Self.formatTime(previewMs)
+            self.currentTimeLabel.stringValue = Self.formatTime(UInt32(round(Double(self.durationMs) * fraction)))
         }
         scrubber.onCommitFraction = { [weak self] fraction in
             guard let self, self.durationMs > 0 else { return }
-            let targetMs = UInt32(max(0, min(Double(self.durationMs), round(Double(self.durationMs) * fraction))))
-            self.positionMs = targetMs
-            self.currentTimeLabel.stringValue = Self.formatTime(targetMs)
+            let targetMs = UInt32(round(Double(self.durationMs) * fraction))
+            self.setPosition(targetMs)
             self.onSeek?(targetMs)
         }
         addSubview(scrubber)
-
-        // Elapsed & total times at y 152 (center)
-        currentTimeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        currentTimeLabel.textColor = PicoSpotTheme.secondaryText
-        currentTimeLabel.alignment = .left
-        currentTimeLabel.frame = NSRect(x: 19, y: 145, width: 52, height: 15)
-        addSubview(currentTimeLabel)
-
-        durationTimeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        durationTimeLabel.textColor = PicoSpotTheme.secondaryText
+        currentTimeLabel.frame = NSRect(x: 14, y: 62.5, width: 40, height: 15)
+        durationTimeLabel.frame = NSRect(x: 286, y: 62.5, width: 40, height: 15)
         durationTimeLabel.alignment = .right
-        durationTimeLabel.frame = NSRect(x: 269, y: 145, width: 52, height: 15)
-        addSubview(durationTimeLabel)
+        for label in [currentTimeLabel, durationTimeLabel] {
+            label.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+            label.textColor = PicoSpotTheme.secondaryText
+            addSubview(label)
+        }
 
-        // Transport centers at x 123, 170, 217, y 165 (30×32 targets)
-        // Quiet Shuffle/Repeat flank the transport at x 62 and x 248.
-        shuffleButton.frame = NSRect(x: 62, y: 149, width: 30, height: 32)
-        shuffleButton.setSymbol("shuffle", pointSize: 12, weight: .medium, accessibility: "Shuffle: Off")
-        shuffleButton.normalTint = PicoSpotTheme.tertiaryText
-        shuffleButton.target = self
-        shuffleButton.action = #selector(shufflePressed)
-        shuffleButton.toolTip = "Shuffle: Off"
-        addSubview(shuffleButton)
+        button(shuffleButton, x: 23, y: 107, action: #selector(shufflePressed), hint: "Shuffle")
+        button(repeatButton, x: 55, y: 107, action: #selector(repeatPressed), hint: "Repeat")
+        button(devicesButton, x: 87, y: 107, action: #selector(devicesPressed), hint: "Switch Spotify Connect device")
+        devicesButton.setSymbol("hifispeaker", pointSize: 13, accessibility: "Switch Spotify Connect device")
+        devicesButton.normalTint = PicoSpotTheme.secondaryText
 
-        previousButton.frame = NSRect(x: 108, y: 149, width: 30, height: 32)
-        previousButton.setSymbol("backward.fill", pointSize: 13, weight: .medium, accessibility: "Previous track")
-        previousButton.normalTint = PicoSpotTheme.secondaryControlInk
-        previousButton.target = self
-        previousButton.action = #selector(previousPressed)
-        previousButton.toolTip = "Previous"
-        addSubview(previousButton)
+        primaryTrigger.frame = NSRect(x: 149, y: 92, width: 78, height: 30)
+        primaryTrigger.target = self
+        primaryTrigger.action = #selector(primaryPressed)
+        setPrimaryAction(nil)
+        addSubview(primaryTrigger)
+        actionsTrigger.frame = NSRect(x: 235, y: 92, width: 96, height: 30)
+        actionsTrigger.target = self
+        actionsTrigger.action = #selector(actionsPressed)
+        actionsTrigger.toolTip = "Actions (⌘K)"
+        addSubview(actionsTrigger)
 
-        playPauseButton.frame = NSRect(x: 155, y: 149, width: 30, height: 32)
-        playPauseButton.setSymbol("play.fill", pointSize: 16, weight: .semibold, accessibility: "Play")
-        playPauseButton.normalTint = PicoSpotTheme.primaryInk
-        playPauseButton.target = self
-        playPauseButton.action = #selector(playPausePressed)
-        playPauseButton.toolTip = "Play / Pause"
-        addSubview(playPauseButton)
-
-        nextButton.frame = NSRect(x: 202, y: 149, width: 30, height: 32)
-        nextButton.setSymbol("forward.fill", pointSize: 13, weight: .medium, accessibility: "Next track")
-        nextButton.normalTint = PicoSpotTheme.secondaryControlInk
-        nextButton.target = self
-        nextButton.action = #selector(nextPressed)
-        nextButton.toolTip = "Next"
-        addSubview(nextButton)
-
-        repeatButton.frame = NSRect(x: 248, y: 149, width: 30, height: 32)
-        repeatButton.setSymbol("repeat", pointSize: 12, weight: .medium, accessibility: "Repeat: Off")
-        repeatButton.normalTint = PicoSpotTheme.tertiaryText
-        repeatButton.target = self
-        repeatButton.action = #selector(repeatPressed)
-        repeatButton.toolTip = "Repeat: Off"
-        addSubview(repeatButton)
-
-        // Full-width hairline at y 196 (bottom edge of 197 pt header)
-        divider.frame = NSRect(x: 0, y: 196, width: 340, height: 1)
-        divider.autoresizingMask = [.width]
-        addSubview(divider)
-
-        setArtwork(nil)
         setLiked(false)
         setShuffleRepeat(shuffle: false, repeatMode: .off)
         setTrack(nil)
+        setPlaybackState(.stopped)
         updateLayerColors()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let px = 1 / (window?.backingScaleFactor ?? 2)
+        let player = NSRect(x: 0, y: 0, width: bounds.width, height: 88)
+        PicoSpotTheme.playerFill.setFill()
+        player.fill()
+        if accent !== PicoSpotTheme.fallbackAccent {
+            let center = NSPoint(x: coverContainer.frame.midX, y: coverContainer.frame.midY)
+            let wash = NSGradient(starting: accent.withAlphaComponent(0.115), ending: accent.withAlphaComponent(0))
+            NSGraphicsContext.saveGraphicsState()
+            player.clip()
+            wash?.draw(fromCenter: center, radius: 0, toCenter: center, radius: 166, options: [])
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        PicoSpotTheme.divider.setFill()
+        for y in [player.minY, player.maxY] {
+            NSRect(x: 0, y: y, width: bounds.width, height: px).fill()
+        }
+        for (button, enabled) in [(shuffleButton, shuffleOn), (repeatButton, repeatMode != .off)] where enabled && hasTrack {
+            accent.setFill()
+            NSBezierPath(ovalIn: NSRect(x: button.frame.midX - 1.25, y: 116.5, width: 2.5, height: 2.5)).fill()
+        }
+        if !primaryTrigger.isHidden {
+            PicoSpotTheme.divider.setFill()
+            NSRect(x: 231, y: 100, width: px, height: 14).fill()
+        }
+    }
+
+    func setPrimaryAction(_ title: String?) {
+        primaryTrigger.isHidden = title == nil
+        primaryTrigger.title = title ?? ""
+        primaryTrigger.setAccessibilityLabel(title.map { "\($0) selection" })
+        needsDisplay = true
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -226,6 +220,7 @@ final class NowPlayingView: NSView {
     func setTrack(_ track: EngineTrack?) {
         if let track, !track.title.isEmpty {
             hasTrack = true
+            titleLabel.frame.origin.y = track.artist.isEmpty ? 24 : 15
             titleLabel.stringValue = track.title
             titleLabel.toolTip = track.title
             titleLabel.setAccessibilityValue(track.title)
@@ -240,6 +235,7 @@ final class NowPlayingView: NSView {
             }
         } else {
             hasTrack = false
+            titleLabel.frame.origin.y = 24
             titleLabel.stringValue = "Not Playing"
             titleLabel.toolTip = nil
             titleLabel.setAccessibilityValue("Not Playing")
@@ -274,10 +270,8 @@ final class NowPlayingView: NSView {
     func setPlaybackState(_ state: PlaybackState) {
         playbackState = state
         isPlaying = (state == .playing)
-        headerBars.isExpanded = isPlaying
         let symbol = isPlaying ? "pause.fill" : "play.fill"
-        playPauseButton.setSymbol(symbol, pointSize: 16, weight: .semibold, accessibility: isPlaying ? "Pause" : "Play")
-        playPauseButton.normalTint = PicoSpotTheme.primaryInk
+        playPauseButton.setSymbol(symbol, pointSize: 13, weight: .semibold, accessibility: isPlaying ? "Pause" : "Play")
         playPauseButton.alphaValue = (state == .loading ? 0.55 : 1.0)
         playPauseButton.toolTip = (state == .loading ? "Buffering…" : "Play / Pause")
         updateControlsEnabled()
@@ -298,7 +292,7 @@ final class NowPlayingView: NSView {
     func setPosition(_ ms: UInt32) {
         positionMs = durationMs > 0 ? min(ms, durationMs) : ms
         let formatted = Self.formatTime(positionMs)
-        if currentTimeLabel.stringValue != formatted {
+        if !scrubber.isDragging, currentTimeLabel.stringValue != formatted {
             currentTimeLabel.stringValue = formatted
         }
         if durationMs > 0 {
@@ -312,8 +306,8 @@ final class NowPlayingView: NSView {
         isLiked = liked
         let symbol = liked ? "heart.fill" : "heart"
         heartButton.setSymbol(symbol, pointSize: 14, weight: .medium, accessibility: liked ? "Remove from Liked Songs" : "Like song")
-        heartButton.normalTint = liked ? PicoSpotTheme.primaryInk : PicoSpotTheme.secondaryText
         heartButton.toolTip = liked ? "Remove from Liked Songs" : "Like song"
+        updateActiveTints()
     }
 
     func setShuffleRepeat(shuffle: Bool, repeatMode: RepeatMode) {
@@ -324,20 +318,9 @@ final class NowPlayingView: NSView {
         let shuffleLabel = shuffle ? "Shuffle: On" : "Shuffle: Off"
         shuffleAccessibilityLabel = shuffleLabel
         shuffleButton.setSymbol(shuffleSymbolName, pointSize: 12, weight: .medium, accessibility: shuffleLabel)
-        shuffleButton.normalTint = shuffle ? PicoSpotTheme.primaryInk : PicoSpotTheme.tertiaryText
         shuffleButton.toolTip = shuffleLabel
 
-        switch repeatMode {
-        case .off:
-            repeatSymbolName = "repeat"
-            repeatButton.normalTint = PicoSpotTheme.tertiaryText
-        case .context:
-            repeatSymbolName = "repeat"
-            repeatButton.normalTint = PicoSpotTheme.primaryInk
-        case .track:
-            repeatSymbolName = "repeat.1"
-            repeatButton.normalTint = PicoSpotTheme.primaryInk
-        }
+        repeatSymbolName = repeatMode == .track ? "repeat.1" : "repeat"
         let repeatLabel: String
         switch repeatMode {
         case .off: repeatLabel = "Repeat: Off"
@@ -347,18 +330,29 @@ final class NowPlayingView: NSView {
         repeatAccessibilityLabel = repeatLabel
         repeatButton.setSymbol(repeatSymbolName, pointSize: 12, weight: .medium, accessibility: repeatLabel)
         repeatButton.toolTip = repeatLabel
+        updateActiveTints()
+    }
+
+    private func updateActiveTints() {
+        let inactive = PicoSpotTheme.secondaryText
+        heartButton.normalTint = isLiked ? accent : inactive
+        shuffleButton.normalTint = shuffleOn ? accent : inactive
+        repeatButton.normalTint = repeatMode == .off ? inactive : accent
+        needsDisplay = true
     }
 
     private func updateControlsEnabled() {
+        needsDisplay = true
         heartButton.isEnabled = hasTrack
         shuffleButton.isEnabled = hasTrack
         previousButton.isEnabled = hasTrack
+        playPauseButton.restingFillColor = hasTrack ? PicoSpotTheme.primaryInk : PicoSpotTheme.fieldFill
         playPauseButton.isEnabled = hasTrack
         nextButton.isEnabled = hasTrack
         repeatButton.isEnabled = hasTrack
     }
 
-    var deviceMenuAnchorView: NSView { actionsTrigger }
+    var deviceMenuAnchorView: NSView { devicesButton }
 
     static func formatTime(_ milliseconds: UInt32) -> String {
         let totalSeconds = Int(milliseconds / 1000)
@@ -396,6 +390,9 @@ final class NowPlayingView: NSView {
 
     // MARK: Actions
 
+    @objc private func primaryPressed() { onActivateSelection?() }
+    @objc private func actionsPressed() { onOpenActions?() }
+    @objc private func devicesPressed() { onOpenDevices?() }
     @objc private func playPausePressed() { onPlayPause?() }
     @objc private func previousPressed() { onPrevious?() }
     @objc private func nextPressed() { onNext?() }
@@ -488,72 +485,53 @@ private final class ClickableArtistLabel: NSTextField {
     }
 }
 
-/// Clickable "Actions  ⌘ K" header trigger with subtle hover feedback.
+/// A native button keeps the entire label and shortcut clickable.
 @MainActor
-private final class ActionsHeaderButton: NSView {
-    var onClick: (() -> Void)?
+private final class ShortcutButton: NSButton {
+    private var capWidth: CGFloat = 0
+    private var isHovered = false { didSet { needsDisplay = true } }
 
-    private let label = NSTextField(labelWithString: "Actions")
-    private let cmdCap = KeycapView(text: "⌘")
-    private let kCap = KeycapView(text: "K")
-    private var trackingAreaRef: NSTrackingArea?
-
-    override var isFlipped: Bool { true }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 6
-
-        label.font = .systemFont(ofSize: 12, weight: .regular)
-        label.textColor = PicoSpotTheme.secondaryText
-        label.alignment = .right
-        label.frame = NSRect(x: 6, y: 8.5, width: 51, height: 15)
-        addSubview(label)
-
-        cmdCap.frame = NSRect(x: 65, y: 7.5, width: 17, height: 17)
-        kCap.frame = NSRect(x: 85, y: 7.5, width: 17, height: 17)
-        addSubview(cmdCap)
-        addSubview(kCap)
-
-        setAccessibilityRole(.button)
-        setAccessibilityLabel("Actions")
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingAreaRef {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.layer?.backgroundColor = PicoSpotTheme.hoverFill.cgColor
+    init(title: String, keys: [String]) {
+        super.init(frame: .zero)
+        isBordered = false
+        self.title = title
+        setAccessibilityLabel(title)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+        for key in keys.reversed() {
+            let cap = KeycapView(text: key)
+            addSubview(cap)
+            capWidth += 20
         }
     }
 
-    override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = NSColor.clear.cgColor
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layout() {
+        super.layout()
+        for (index, cap) in subviews.compactMap({ $0 as? KeycapView }).enumerated() {
+            cap.frame.origin = NSPoint(x: bounds.width - 24 - CGFloat(index) * 20, y: bounds.midY - 8.5)
+        }
     }
 
-    override func mouseDown(with event: NSEvent) {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.layer?.backgroundColor = PicoSpotTheme.selectionFill.cgColor
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isHighlighted || isHovered {
+            (isHighlighted ? PicoSpotTheme.selectionFill : PicoSpotTheme.hoverFill).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
         }
-        onClick?()
-        layer?.backgroundColor = NSColor.clear.cgColor
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: PicoSpotTheme.secondaryText,
+        ]
+        let size = title.size(withAttributes: attributes)
+        let origin = NSPoint(x: bounds.width - capWidth - 10 - size.width, y: bounds.midY - size.height / 2)
+        (title as NSString).draw(at: origin, withAttributes: attributes)
     }
 }
