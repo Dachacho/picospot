@@ -16,11 +16,17 @@ final class ArtworkCache {
         let maxPixelSize: Int
     }
 
+    private struct InFlight {
+        let token: UUID
+        let task: Task<SendableCGImage?, Never>
+        var waiterIDs: Set<UUID>
+    }
+
     private let session: URLSession
     private let maxEntries = 16
     private var entries: [String: Entry] = [:]
     private var recency: [String] = []
-    private var inFlight: [String: Task<SendableCGImage?, Never>] = [:]
+    private var inFlight: [String: InFlight] = [:]
     private var cacheEpoch = 0
     private var protectedKey: String?
 
@@ -37,16 +43,34 @@ final class ArtworkCache {
 
     var count: Int { entries.count }
 
+    /// Synchronous cache lookup for row views. Updates LRU recency on a hit.
+    func cachedImage(for url: URL, maxPixelSize: Int) -> NSImage? {
+        let key = Self.key(url: url, maxPixelSize: maxPixelSize)
+        guard let entry = entries[key] else { return nil }
+        touch(key)
+        return entry.image
+    }
+
+    /// Pins the currently-playing Now Playing artwork key so LRU eviction skips it.
+    func setProtectedNowPlaying(artworkURL: URL?) {
+        protectedKey = artworkURL.map { Self.key(url: $0, maxPixelSize: 128) }
+    }
+
     func image(for url: URL, maxPixelSize: Int) async -> NSImage? {
+        if Task.isCancelled { return nil }
         let key = Self.key(url: url, maxPixelSize: maxPixelSize)
         let startEpoch = cacheEpoch
         if let entry = entries[key] {
             touch(key)
             return entry.image
         }
-        let decoded: SendableCGImage?
-        if let existing = inFlight[key] {
-            decoded = await existing.value
+
+        let waiterID = UUID()
+        let entry: InFlight
+        if var existing = inFlight[key] {
+            existing.waiterIDs.insert(waiterID)
+            inFlight[key] = existing
+            entry = existing
         } else {
             let session = self.session
             let task = Task<SendableCGImage?, Never> {
@@ -62,10 +86,20 @@ final class ArtworkCache {
                     return nil
                 }
             }
-            inFlight[key] = task
-            decoded = await task.value
-            inFlight.removeValue(forKey: key)
+            let newEntry = InFlight(token: UUID(), task: task, waiterIDs: [waiterID])
+            inFlight[key] = newEntry
+            entry = newEntry
         }
+
+        let token = entry.token
+        let decoded: SendableCGImage? = await withTaskCancellationHandler {
+            await entry.task.value
+        } onCancel: { [weak self, key, token, waiterID] in
+            Task { @MainActor in
+                self?.cancelWaiter(key: key, token: token, waiterID: waiterID)
+            }
+        }
+        finishWaiter(key: key, token: token)
 
         guard let cgImage = decoded?.image else { return nil }
         let image = NSImage(
@@ -89,14 +123,14 @@ final class ArtworkCache {
     /// Now Playing artwork (128px). Called when the popover closes.
     func purgeKeepingOnlyNowPlaying(artworkURL: URL?) {
         cacheEpoch += 1
-        let keepKey = artworkURL.map { Self.key(url: $0, maxPixelSize: 128) }
-        protectedKey = keepKey
+        setProtectedNowPlaying(artworkURL: artworkURL)
+        let keepKey = protectedKey
         for key in entries.keys where key != keepKey {
             entries.removeValue(forKey: key)
         }
         recency = recency.filter { $0 == keepKey }
-        for (key, task) in inFlight where key != keepKey {
-            task.cancel()
+        for key in Array(inFlight.keys) where key != keepKey {
+            inFlight[key]?.task.cancel()
             inFlight.removeValue(forKey: key)
         }
         session.configuration.urlCache?.removeAllCachedResponses()
@@ -108,14 +142,35 @@ final class ArtworkCache {
         entries.removeAll()
         recency.removeAll()
         for task in inFlight.values {
-            task.cancel()
+            task.task.cancel()
         }
         inFlight.removeAll()
+        session.configuration.urlCache?.removeAllCachedResponses()
+    }
+
+    private func cancelWaiter(key: String, token: UUID, waiterID: UUID) {
+        guard var entry = inFlight[key], entry.token == token else { return }
+        entry.waiterIDs.remove(waiterID)
+        if entry.waiterIDs.isEmpty, key != protectedKey {
+            entry.task.cancel()
+            inFlight.removeValue(forKey: key)
+        } else {
+            inFlight[key] = entry
+        }
+    }
+
+    private func finishWaiter(key: String, token: UUID) {
+        if inFlight[key]?.token == token {
+            inFlight.removeValue(forKey: key)
+        }
     }
 
     private func store(key: String, image: NSImage, maxPixelSize: Int) {
-        while entries.count >= maxEntries, let oldest = recency.first {
-            recency.removeFirst()
+        while entries.count >= maxEntries {
+            guard let evictIndex = recency.firstIndex(where: { $0 != protectedKey }) else {
+                break
+            }
+            let oldest = recency.remove(at: evictIndex)
             entries.removeValue(forKey: oldest)
         }
         entries[key] = Entry(image: image, maxPixelSize: maxPixelSize)
@@ -132,15 +187,18 @@ final class ArtworkCache {
         "\(maxPixelSize)|\(url.absoluteString)"
     }
 
-    private struct SendableCGImage: @unchecked Sendable {
+    struct SendableCGImage: @unchecked Sendable {
         let image: CGImage
     }
 
-    nonisolated private static func decodeThumbnail(data: Data, maxPixelSize: Int) async -> SendableCGImage? {
-        await Task.detached(priority: .userInitiated) {
+    nonisolated static func decodeThumbnail(data: Data, maxPixelSize: Int) async -> SendableCGImage? {
+        if Task.isCancelled { return nil }
+        let task = Task.detached(priority: .userInitiated) { () -> SendableCGImage? in
+            if Task.isCancelled { return nil }
             guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
                 return nil
             }
+            if Task.isCancelled { return nil }
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
@@ -150,7 +208,13 @@ final class ArtworkCache {
             guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
                 return nil
             }
+            if Task.isCancelled { return nil }
             return SendableCGImage(image: cgImage)
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 }
