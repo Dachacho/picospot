@@ -6,6 +6,7 @@ enum SpotifyAPIError: LocalizedError, Equatable {
     case unauthorized
     case httpError(status: Int, body: String)
     case rateLimited
+    case quotaExceeded
 
     var errorDescription: String? {
         switch self {
@@ -26,7 +27,29 @@ enum SpotifyAPIError: LocalizedError, Equatable {
                 : "Spotify request failed (HTTP \(status)): \(detail)"
         case .rateLimited:
             return "Spotify rate limit reached. Please try again shortly."
+        case .quotaExceeded:
+            return "Spotify API quota reached for your developer app. Try again later."
         }
+    }
+
+    /// Detects Spotify's `QUOTA_EXCEEDED` 429 payload, which is a developer-app
+    /// quota exhaustion rather than a transient rate limit and must not be retried.
+    static func isQuotaExceeded(body: String) -> Bool {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        if let error = json["error"] as? [String: Any],
+           let reason = error["reason"] as? String,
+           reason == "QUOTA_EXCEEDED" {
+            return true
+        }
+        if let reason = json["reason"] as? String,
+           reason == "QUOTA_EXCEEDED" {
+            return true
+        }
+        return false
     }
 
     /// Extracts Spotify's human-readable `error.message` from JSON error payloads.
@@ -67,6 +90,9 @@ struct SpotifyTokenProvider: Sendable {
 final class SpotifyWebAPIClient: Sendable {
     static let baseURL = URL(string: "https://api.spotify.com")!
 
+    private static let rateLimitLock = NSLock()
+    nonisolated(unsafe) private static var sharedRateLimitUntil: Date?
+
     private let session: URLSession
     private let tokens: SpotifyTokenProvider
     private let baseURL: URL
@@ -98,6 +124,7 @@ final class SpotifyWebAPIClient: Sendable {
         var components = URLComponents(url: baseURL.appendingPathComponent("v1/search"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
             URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "best_match", value: "true"),
             URLQueryItem(name: "type", value: "track,album,artist,playlist"),
             // 2026 Personal Tier returns at most 10 items per type. Always request 10.
             URLQueryItem(name: "limit", value: "10"),
@@ -379,6 +406,39 @@ final class SpotifyWebAPIClient: Sendable {
 
     // MARK: Retry / error handling
 
+    /// Remaining seconds in the shared Retry-After window (0 when no gate is active).
+    var activeRateLimitRemainingSeconds: TimeInterval {
+        Self.currentRateLimitRemaining()
+    }
+
+    /// Clears the shared Retry-After gate (used by tests for isolation).
+    func resetRateLimitGate() {
+        Self.rateLimitLock.lock()
+        Self.sharedRateLimitUntil = nil
+        Self.rateLimitLock.unlock()
+    }
+
+    private static func currentRateLimitRemaining(now: Date = Date()) -> TimeInterval {
+        rateLimitLock.lock()
+        defer { rateLimitLock.unlock() }
+        guard let until = sharedRateLimitUntil else { return 0 }
+        let remaining = until.timeIntervalSince(now)
+        if remaining <= 0 {
+            sharedRateLimitUntil = nil
+            return 0
+        }
+        return remaining
+    }
+
+    private static func setSharedRateLimit(until date: Date) {
+        rateLimitLock.lock()
+        defer { rateLimitLock.unlock() }
+        if let existing = sharedRateLimitUntil, existing >= date {
+            return
+        }
+        sharedRateLimitUntil = date
+    }
+
     static func retryDelay(from response: HTTPURLResponse,
                            now: Date = Date()) -> TimeInterval? {
         guard let raw = response.value(forHTTPHeaderField: "Retry-After") else { return nil }
@@ -409,11 +469,19 @@ final class SpotifyWebAPIClient: Sendable {
     }
 
     private func execute(_ baseRequest: URLRequest) async throws -> Data {
+        // Fail fast while a shared Retry-After window is active so concurrent
+        // or subsequent requests do not hammer Spotify.
+        if Self.currentRateLimitRemaining() > 0 {
+            throw SpotifyAPIError.rateLimited
+        }
         var token = try await tokens.validToken()
         var didRefresh = false
         var rateLimitAttempts = 0
 
         while true {
+            if Self.currentRateLimitRemaining() > 0 {
+                throw SpotifyAPIError.rateLimited
+            }
             var request = baseRequest
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
@@ -436,6 +504,12 @@ final class SpotifyWebAPIClient: Sendable {
                 didRefresh = true
                 token = try await tokens.forceRefresh(token)
             case 429:
+                let body = String(data: data, encoding: .utf8) ?? ""
+                // Developer-app quota exhaustion is not a transient rate limit:
+                // never auto-retry it.
+                if SpotifyAPIError.isQuotaExceeded(body: body) {
+                    throw SpotifyAPIError.quotaExceeded
+                }
                 let delay = Self.retryDelay(from: http) ?? 1
                 // Never hang the UI for long Retry-After windows (e.g. 60s+).
                 if rateLimitAttempts < 2, delay <= 5 {
@@ -444,6 +518,7 @@ final class SpotifyWebAPIClient: Sendable {
                         try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
                     }
                 } else {
+                    Self.setSharedRateLimit(until: Date().addingTimeInterval(delay))
                     throw SpotifyAPIError.rateLimited
                 }
             default:

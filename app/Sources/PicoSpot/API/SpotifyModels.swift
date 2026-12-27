@@ -458,11 +458,99 @@ struct Paging<T: Codable & Sendable>: Codable, Sendable {
     }
 }
 
+/// The `best_match` object returned by Spotify search (`best_match=true`).
+enum SpotifyBestMatch: Codable, Sendable, Equatable {
+    case track(SpotifyTrack)
+    case artist(SpotifyArtist)
+    case album(SpotifyAlbum)
+    case playlist(SpotifyPlaylist)
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case item
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try container.decode(String.self, forKey: .type)
+        switch type {
+        case "track":
+            self = .track(try container.decode(SpotifyTrack.self, forKey: .item))
+        case "artist":
+            self = .artist(try container.decode(SpotifyArtist.self, forKey: .item))
+        case "album":
+            self = .album(try container.decode(SpotifyAlbum.self, forKey: .item))
+        case "playlist":
+            self = .playlist(try container.decode(SpotifyPlaylist.self, forKey: .item))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: container,
+                debugDescription: "Unknown best_match type: \(type)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .track(let item):
+            try container.encode("track", forKey: .type)
+            try container.encode(item, forKey: .item)
+        case .artist(let item):
+            try container.encode("artist", forKey: .type)
+            try container.encode(item, forKey: .item)
+        case .album(let item):
+            try container.encode("album", forKey: .type)
+            try container.encode(item, forKey: .item)
+        case .playlist(let item):
+            try container.encode("playlist", forKey: .type)
+            try container.encode(item, forKey: .item)
+        }
+    }
+}
+
 struct SpotifySearchResponse: Codable, Sendable {
     let tracks: Paging<SpotifyTrack>?
     let albums: Paging<SpotifyAlbum>?
     let artists: Paging<SpotifyArtist>?
     let playlists: Paging<SpotifyPlaylist>?
+    let bestMatch: SpotifyBestMatch?
+
+    enum CodingKeys: String, CodingKey {
+        case tracks
+        case albums
+        case artists
+        case playlists
+        case bestMatch = "best_match"
+    }
+
+    init(tracks: Paging<SpotifyTrack>? = nil,
+         albums: Paging<SpotifyAlbum>? = nil,
+         artists: Paging<SpotifyArtist>? = nil,
+         playlists: Paging<SpotifyPlaylist>? = nil,
+         bestMatch: SpotifyBestMatch? = nil) {
+        self.tracks = tracks
+        self.albums = albums
+        self.artists = artists
+        self.playlists = playlists
+        self.bestMatch = bestMatch
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        tracks = try container.decodeIfPresent(Paging<SpotifyTrack>.self, forKey: .tracks)
+        albums = try container.decodeIfPresent(Paging<SpotifyAlbum>.self, forKey: .albums)
+        artists = try container.decodeIfPresent(Paging<SpotifyArtist>.self, forKey: .artists)
+        playlists = try container.decodeIfPresent(Paging<SpotifyPlaylist>.self, forKey: .playlists)
+        // Unrecognized or malformed `best_match` payloads must never fail the
+        // whole search response; degrade gracefully to nil.
+        if let decoded = try? container.decodeIfPresent(SpotifyBestMatch.self, forKey: .bestMatch) {
+            bestMatch = decoded
+        } else {
+            bestMatch = nil
+        }
+    }
 
     var trackItems: [SpotifyTrack] { tracks?.itemList ?? [] }
     var albumItems: [SpotifyAlbum] { albums?.itemList ?? [] }

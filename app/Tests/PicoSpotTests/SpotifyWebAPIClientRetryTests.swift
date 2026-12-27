@@ -320,6 +320,8 @@ private func makeMockSession() -> URLSession {
         let session = makeMockSession()
         defer { session.invalidateAndCancel() }
         let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+        client.resetRateLimitGate()
+        defer { client.resetRateLimitGate() }
 
         MockURLProtocol.reset { _ in
             (
@@ -337,6 +339,114 @@ private func makeMockSession() -> URLSession {
         } catch {
             Issue.record("Unexpected error: \(error)")
         }
+        #expect(MockURLProtocol.requests.count == 1)
+    }
+
+    @Test func quotaExceeded429ThrowsImmediatelyWithoutRetrying() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+        client.resetRateLimitGate()
+        defer { client.resetRateLimitGate() }
+
+        MockURLProtocol.reset { request in
+            let url = request.url!
+            let body = #"{"error":{"status":429,"reason":"QUOTA_EXCEEDED","message":"API requests exceeded quota"}}"#
+            return (
+                mockResponse(url: url, status: 429, headers: ["Retry-After": "0"]),
+                Data(body.utf8)
+            )
+        }
+        defer { MockURLProtocol.reset() }
+
+        do {
+            _ = try await client.search(query: "quota")
+            Issue.record("Expected quotaExceeded error")
+        } catch let error as SpotifyAPIError {
+            #expect(error == .quotaExceeded)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+
+        #expect(MockURLProtocol.requests.count == 1)
+        #expect(client.activeRateLimitRemainingSeconds == 0)
+    }
+
+    @Test func quotaExceededDetectionReadsNestedAndTopLevelReasons() {
+        #expect(SpotifyAPIError.isQuotaExceeded(
+            body: #"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#
+        ))
+        #expect(SpotifyAPIError.isQuotaExceeded(
+            body: #"{"reason":"QUOTA_EXCEEDED"}"#
+        ))
+        #expect(!SpotifyAPIError.isQuotaExceeded(
+            body: #"{"error":{"status":429,"reason":"RATE_LIMITED"}}"#
+        ))
+        #expect(!SpotifyAPIError.isQuotaExceeded(body: "rate limited"))
+        #expect(!SpotifyAPIError.isQuotaExceeded(body: ""))
+    }
+
+    @Test func sharedRateLimitGateFailsFastAcrossClientsUntilReset() async throws {
+        let tokens = makeTokenProvider(
+            validToken: { "token" },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        defer { session.invalidateAndCancel() }
+        let firstClient = SpotifyWebAPIClient(tokens: tokens, session: session)
+        let secondClient = SpotifyWebAPIClient(tokens: tokens, session: session)
+        firstClient.resetRateLimitGate()
+        defer { firstClient.resetRateLimitGate() }
+
+        MockURLProtocol.reset { request in
+            let url = request.url!
+            return (
+                mockResponse(url: url, status: 429, headers: ["Retry-After": "60"]),
+                Data("rate limited".utf8)
+            )
+        }
+        defer { MockURLProtocol.reset() }
+
+        do {
+            _ = try await firstClient.playlists()
+            Issue.record("Expected rateLimited error")
+        } catch let error as SpotifyAPIError {
+            #expect(error == .rateLimited)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+
+        #expect(MockURLProtocol.requests.count == 1)
+        #expect(firstClient.activeRateLimitRemainingSeconds > 0)
+        #expect(secondClient.activeRateLimitRemainingSeconds > 0)
+
+        // A different client instance must fail fast without hitting the network.
+        do {
+            _ = try await secondClient.devices()
+            Issue.record("Expected rateLimited error from shared gate")
+        } catch let error as SpotifyAPIError {
+            #expect(error == .rateLimited)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+        #expect(MockURLProtocol.requests.count == 1)
+
+        firstClient.resetRateLimitGate()
+        #expect(secondClient.activeRateLimitRemainingSeconds == 0)
+
+        MockURLProtocol.reset { request in
+            let url = request.url!
+            return (
+                mockResponse(url: url, status: 200),
+                Data(#"{"devices":[]}"#.utf8)
+            )
+        }
+        let devices = try await secondClient.devices()
+        #expect(devices.isEmpty)
         #expect(MockURLProtocol.requests.count == 1)
     }
 
@@ -493,6 +603,7 @@ private func makeMockSession() -> URLSession {
         let components = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) })
         let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
         #expect(items["q"] == "found song")
+        #expect(items["best_match"] == "true")
         #expect(items["type"] == "track,album,artist,playlist")
         #expect(items["limit"] == "10")
     }
