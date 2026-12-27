@@ -321,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let api: SpotifyWebAPIClient
     private let mediaKeys = MediaKeyController()
     private let likeCoalescer = LikeCoalescer()
+    private let albumLikeCoalescer = LikeCoalescer()
     private let shuffleCoordinator = ShufflePersistenceCoordinator()
     private let popoverToggleGuard = PopoverToggleGuard()
 
@@ -447,6 +448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         likedCheckTask = nil
         likedGeneration += 1
         likeCoalescer.cancelAll()
+        albumLikeCoalescer.cancelAll()
         artworkTask?.cancel()
         popoverVC.handlePopoverClosed()
         engine?.shutdown()
@@ -520,6 +522,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onUnlikeTrack: { [weak self] track, completion in
                 guard let self else { completion(false); return }
                 self.setSaved(track, saved: false, completion: completion)
+            },
+            onSaveAlbum: { [weak self] album, completion in
+                guard let self else { completion(false); return }
+                self.setAlbumSaved(album, saved: true, completion: completion)
+            },
+            onUnsaveAlbum: { [weak self] album, completion in
+                guard let self else { completion(false); return }
+                self.setAlbumSaved(album, saved: false, completion: completion)
             },
             onRequestClose: { [weak self] in self?.closePopover() }
         )
@@ -727,6 +737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         likedCheckTask = nil
         likedGeneration += 1
         likeCoalescer.cancelAll()
+        albumLikeCoalescer.cancelAll()
         artworkTask?.cancel()
         artworkTask = nil
 
@@ -1155,6 +1166,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popoverVC.setLiked(result.baseline)
             mediaKeys.setLiked(result.baseline)
         }
+    }
+
+    private func setAlbumSaved(_ album: SpotifyAlbum, saved: Bool,
+                               completion: @escaping (Bool) -> Void) {
+        guard let id = album.id ?? album.albumIDFromURI else {
+            completion(false)
+            return
+        }
+        setAlbumSaved(albumID: id, saved: saved, completion: completion)
+    }
+
+    private func setAlbumSaved(albumID: String, saved: Bool,
+                               completion: @escaping (Bool) -> Void = { _ in }) {
+        let baseline = albumLikeCoalescer.baseline(for: albumID)
+            ?? popoverVC.isKnownSavedAlbum(uri: "spotify:album:\(albumID)")
+            ?? false
+        albumLikeCoalescer.request(
+            trackID: albumID,
+            desired: saved,
+            baseline: baseline,
+            completion: completion,
+            mutation: { [weak self] albumID, desired in
+                guard let self else { return false }
+                do {
+                    if desired {
+                        try await self.api.saveAlbum(albumID: albumID)
+                    } else {
+                        try await self.api.unsaveAlbum(albumID: albumID)
+                    }
+                    return true
+                } catch {
+                    if self.isSignedIn, self.popover.isShown {
+                        self.popoverVC.showError(ErrorPresenter.present(error).message)
+                    }
+                    return false
+                }
+            },
+            onResult: { [weak self] result in
+                self?.handleAlbumLikeMutationResult(result)
+            }
+        )
+    }
+
+    private func handleAlbumLikeMutationResult(_ result: LikeCoalescer.Result) {
+        guard isSignedIn,
+              albumLikeCoalescer.isLatest(trackID: result.trackID, generation: result.generation) else {
+            return
+        }
+        guard result.succeeded else { return }
+        popoverVC.invalidateLikedAlbumsCache()
+        guard !result.desired, popover.isShown else { return }
+        popoverVC.showToast(
+            "Removed from Liked Albums",
+            actionTitle: "Undo",
+            action: { [weak self] in
+                self?.setAlbumSaved(albumID: result.trackID, saved: true)
+            },
+            autoDismissSeconds: 6.0
+        )
     }
 
     private func checkLiked(track: EngineTrack) {

@@ -19,6 +19,8 @@ struct PopoverActions {
     var onAddToQueue: (SpotifyTrack) -> Void = { _ in }
     var onLikeTrack: (SpotifyTrack, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
     var onUnlikeTrack: (SpotifyTrack, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
+    var onSaveAlbum: (SpotifyAlbum, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
+    var onUnsaveAlbum: (SpotifyAlbum, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
     var onRequestClose: () -> Void
 }
 
@@ -29,6 +31,7 @@ final class PopoverViewController: NSViewController {
     enum LibraryDestination: String, CaseIterable {
         case playlists = "Playlists"
         case liked = "Liked Songs"
+        case albums = "Liked Albums"
         case queue = "Up Next"
         case recentlyPlayed = "Recently Played"
 
@@ -102,6 +105,7 @@ final class PopoverViewController: NSViewController {
     private var snapshotTask: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
     private var likedRevision = 0
+    private var likedAlbumsRevision = 0
 
     private struct PlaylistDetail {
         let instance = UUID()
@@ -191,6 +195,13 @@ final class PopoverViewController: NSViewController {
     private var likedLoading = false
     private var knownSavedTrackURIs: Set<String> = []
     private var knownUnsavedTrackURIs: Set<String> = []
+
+    private var likedAlbums: [SpotifyAlbum] = []
+    private var likedAlbumsNextOffset: Int? = 0
+    private var likedAlbumsLoaded = false
+    private var likedAlbumsLoading = false
+    private var knownSavedAlbumURIs: Set<String> = []
+    private var knownUnsavedAlbumURIs: Set<String> = []
 
     private struct TrackedDataTask {
         let id: UUID
@@ -746,6 +757,12 @@ final class PopoverViewController: NSViewController {
         return nil
     }
 
+    func isKnownSavedAlbum(uri: String) -> Bool? {
+        if knownSavedAlbumURIs.contains(uri) { return true }
+        if knownUnsavedAlbumURIs.contains(uri) { return false }
+        return nil
+    }
+
     func setSoloistBinaryMissing(_ missing: Bool) {
         onboardingVC.setSoloistBinaryMissing(missing)
     }
@@ -860,6 +877,16 @@ final class PopoverViewController: NSViewController {
                     text = "Loading liked songs…"
                 } else if likedLoaded {
                     text = "No liked songs yet"
+                } else {
+                    text = ""
+                }
+            case .albums:
+                if !rows.isEmpty {
+                    text = ""
+                } else if likedAlbumsLoading {
+                    text = "Loading liked albums…"
+                } else if likedAlbumsLoaded {
+                    text = "No liked albums yet"
                 } else {
                     text = ""
                 }
@@ -1092,6 +1119,7 @@ final class PopoverViewController: NSViewController {
         tableView.reloadData()
         playlistsLoading = false
         likedLoading = false
+        likedAlbumsLoading = false
         showError("")
         statusLabel.isHidden = true
         statusLabel.stringValue = ""
@@ -1108,6 +1136,17 @@ final class PopoverViewController: NSViewController {
         }
     }
 
+    func invalidateLikedAlbumsCache() {
+        likedAlbumsRevision += 1
+        likedAlbumsLoaded = false
+        likedAlbumsLoading = false
+        likedAlbumsNextOffset = 0
+        likedAlbums = []
+        if isPopoverVisible, !isSearching, albumDetail == nil, artistDetail == nil, playlistDetail == nil, libraryDestination == .albums {
+            refreshCurrentView()
+        }
+    }
+
     func clearLibraryCache() {
         resetBrowsingTasks(keepLocation: false)
         playlists = []
@@ -1120,6 +1159,12 @@ final class PopoverViewController: NSViewController {
         likedLoading = false
         knownSavedTrackURIs.removeAll()
         knownUnsavedTrackURIs.removeAll()
+        likedAlbums = []
+        likedAlbumsNextOffset = 0
+        likedAlbumsLoaded = false
+        likedAlbumsLoading = false
+        knownSavedAlbumURIs.removeAll()
+        knownUnsavedAlbumURIs.removeAll()
     }
 
     // MARK: Engine state updates
@@ -1253,6 +1298,30 @@ final class PopoverViewController: NSViewController {
         return likedTracks.contains { $0.uri == uri }
     }
 
+    private func recordSavedAlbumState(uri: String, saved: Bool) {
+        guard !uri.isEmpty else { return }
+        if saved {
+            knownSavedAlbumURIs.insert(uri)
+            knownUnsavedAlbumURIs.remove(uri)
+        } else {
+            knownUnsavedAlbumURIs.insert(uri)
+            knownSavedAlbumURIs.remove(uri)
+        }
+    }
+
+    func revertSavedAlbumState(uri: String, intendedSaved: Bool) {
+        recordSavedAlbumState(uri: uri, saved: !intendedSaved)
+        reloadVisibleRowsPreservingSelection()
+    }
+
+    private func isAlbumSaved(_ album: SpotifyAlbum) -> Bool {
+        if let uri = album.spotifyURI {
+            if knownSavedAlbumURIs.contains(uri) { return true }
+            if knownUnsavedAlbumURIs.contains(uri) { return false }
+        }
+        return likedAlbums.contains { Self.matches($0, album) }
+    }
+
     func refreshQueueIfVisible() {
         guard isPopoverVisible,
               !isSearching,
@@ -1381,6 +1450,13 @@ final class PopoverViewController: NSViewController {
                 selectedFirstIfNeeded()
                 if !likedLoaded && !likedLoading {
                     loadLikedSongs(reset: true)
+                }
+            case .albums:
+                rows = likedAlbums.map { .album($0) }
+                tableView.reloadData()
+                selectedFirstIfNeeded()
+                if !likedAlbumsLoaded && !likedAlbumsLoading {
+                    loadLikedAlbums(reset: true)
                 }
             }
         }
@@ -1566,6 +1642,74 @@ final class PopoverViewController: NSViewController {
         dataTasks.append(TrackedDataTask(id: taskID, task: task))
     }
 
+    private func loadLikedAlbums(reset: Bool) {
+        if likedAlbumsLoading { return }
+        if !reset {
+            guard likedAlbumsLoaded, likedAlbumsNextOffset != nil else { return }
+        }
+        let offset = reset ? 0 : (likedAlbumsNextOffset ?? 0)
+        if reset {
+            likedAlbums = []
+            likedAlbumsNextOffset = 0
+            likedAlbumsLoaded = false
+        }
+        likedAlbumsLoading = true
+        updateStatusLabel()
+        let epoch = dataEpoch
+        let revision = likedAlbumsRevision
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.dataTasks.removeAll { $0.id == taskID } }
+            do {
+                let page = try await self.api.likedAlbums(offset: offset)
+                guard self.dataEpoch == epoch, self.likedAlbumsRevision == revision else { return }
+                self.showError("")
+                let albums = page.itemList.compactMap(\.album)
+                for album in albums {
+                    if let uri = album.spotifyURI {
+                        self.recordSavedAlbumState(uri: uri, saved: true)
+                    }
+                }
+                if reset {
+                    self.likedAlbums = albums
+                } else {
+                    self.likedAlbums.append(contentsOf: albums)
+                }
+                self.likedAlbumsNextOffset = page.next == nil || page.rawItemCount == 0 ? nil : offset + page.rawItemCount
+                self.likedAlbumsLoaded = true
+                self.likedAlbumsLoading = false
+                if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .albums {
+                    let previous = self.tableView.selectedRow
+                    let scrollOrigin = self.scrollView.contentView.bounds.origin
+                    self.rows = self.likedAlbums.map { .album($0) }
+                    self.tableView.reloadData()
+                    self.restoreSelectionOrFirst(previous)
+                    if !reset {
+                        self.scrollView.contentView.scroll(to: scrollOrigin)
+                    }
+                }
+                self.updateStatusLabel()
+            } catch is CancellationError {
+                guard self.dataEpoch == epoch, self.likedAlbumsRevision == revision else { return }
+                self.likedAlbumsLoading = false
+                self.updateStatusLabel()
+            } catch {
+                guard self.dataEpoch == epoch, self.likedAlbumsRevision == revision else { return }
+                self.likedAlbumsLoading = false
+                fputs("[PicoSpot] likedAlbums error: \(error.localizedDescription)\n", stderr)
+                if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .albums {
+                    self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry") { [weak self] in
+                        self?.showError("")
+                        self?.loadLikedAlbums(reset: reset)
+                    }
+                }
+                self.updateStatusLabel()
+            }
+        }
+        dataTasks.append(TrackedDataTask(id: taskID, task: task))
+    }
+
     private func loadMorePlaylistTracks() {
         guard var detail = playlistDetail, !detail.loading, detail.nextOffset != nil else { return }
         let offset = detail.nextOffset ?? 0
@@ -1645,6 +1789,8 @@ final class PopoverViewController: NSViewController {
             loadPlaylists(reset: false)
         case .liked:
             loadLikedSongs(reset: false)
+        case .albums:
+            loadLikedAlbums(reset: false)
         }
     }
 
@@ -2394,7 +2540,7 @@ final class PopoverViewController: NSViewController {
                 tracks = likedTracks
             case .queue, .recentlyPlayed:
                 tracks = snapshot ?? []
-            case .playlists:
+            case .playlists, .albums:
                 tracks = []
             }
         }
@@ -2655,12 +2801,21 @@ final class PopoverViewController: NSViewController {
         }
     }
 
+    func debugRowAlbumIDs() -> [String] {
+        rows.compactMap { row in
+            if case .album(let album) = row { return album.id ?? album.albumIDFromURI }
+            return nil
+        }
+    }
+
     var debugSearchFieldText: String { searchField.stringValue }
     var debugSearchHasFocus: Bool {
         searchField.currentEditor() != nil || view.window?.firstResponder === searchField
     }
     var debugKnownSavedTrackURIs: Set<String> { knownSavedTrackURIs }
     var debugKnownUnsavedTrackURIs: Set<String> { knownUnsavedTrackURIs }
+    var debugKnownSavedAlbumURIs: Set<String> { knownSavedAlbumURIs }
+    var debugKnownUnsavedAlbumURIs: Set<String> { knownUnsavedAlbumURIs }
     var debugScrollOriginY: CGFloat { scrollView.contentView.bounds.origin.y }
     var debugSnapshotTaskActive: Bool { snapshotTask != nil }
 
@@ -2718,8 +2873,9 @@ final class PopoverViewController: NSViewController {
             case "l": actions.onToggleLike()
             case "1": switchLibrary(to: .playlists)
             case "2": switchLibrary(to: .liked)
-            case "3": switchLibrary(to: .queue)
-            case "4": switchLibrary(to: .recentlyPlayed)
+            case "3": switchLibrary(to: .albums)
+            case "4": switchLibrary(to: .queue)
+            case "5": switchLibrary(to: .recentlyPlayed)
             case ".": actions.onPlayPause()
             case "[": actions.onPrevious()
             case "]": actions.onNext()
@@ -2859,6 +3015,25 @@ extension PopoverViewController: NSMenuDelegate {
         case .album(let album):
             add("View Tracks") { $0.enterAlbum(album) }
             if let uri = album.spotifyURI { add("Play Album") { $0.actions.onPlayContext(uri) } }
+            if let uri = album.spotifyURI, Self.hasIdentity(id: album.id, uri: uri) {
+                if isAlbumSaved(album) {
+                    add("Remove from Liked Albums") { controller in
+                        controller.recordSavedAlbumState(uri: uri, saved: false)
+                        controller.actions.onUnsaveAlbum(album) { [weak controller] succeeded in
+                            guard !succeeded else { return }
+                            controller?.revertSavedAlbumState(uri: uri, intendedSaved: false)
+                        }
+                    }
+                } else {
+                    add("Save Album") { controller in
+                        controller.recordSavedAlbumState(uri: uri, saved: true)
+                        controller.actions.onSaveAlbum(album) { [weak controller] succeeded in
+                            guard !succeeded else { return }
+                            controller?.revertSavedAlbumState(uri: uri, intendedSaved: true)
+                        }
+                    }
+                }
+            }
             url = album.spotifyWebURL
         case .playlist(let playlist):
             add("Open Playlist") { $0.enterPlaylist(playlist) }

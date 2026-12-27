@@ -288,6 +288,22 @@ MUTANTS = [
         "if !__isMutant(31), let artworkURL, let cached = cache.cachedImage(for: artworkURL, maxPixelSize: 80) {",
         "PopoverBehaviorTests/trackRowUsesCachedThumbnailImmediatelyWithoutRefetching",
     ),
+    (
+        32,
+        "WebAPI: break liked albums endpoint path",
+        "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
+        'baseURL.appendingPathComponent("v1/me/albums")',
+        'baseURL.appendingPathComponent(__isMutant(32) ? "v1/me/tracks" : "v1/me/albums")',
+        "SpotifyModelsTests|PopoverBehaviorTests/likedAlbumsPaginationCountsNullEntriesUsingRawItemCount",
+    ),
+    (
+        33,
+        "WebAPI: break album library URI prefix",
+        "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
+        'albumID.hasPrefix("spotify:") ? albumID : "spotify:album:\\(albumID)"',
+        'albumID.hasPrefix("spotify:") ? albumID : (__isMutant(33) ? "spotify:track:\\(albumID)" : "spotify:album:\\(albumID)")',
+        "SpotifyModelsTests",
+    ),
 ]
 
 # Mutants whose failure mode is a long sleep/backoff that is expected to hit

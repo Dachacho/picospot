@@ -141,6 +141,13 @@ struct SpotifyAlbum: Codable, Sendable, Equatable {
         return nil
     }
 
+    var albumIDFromURI: String? {
+        let prefix = "spotify:album:"
+        guard let uri, uri.hasPrefix(prefix) else { return nil }
+        let suffix = uri.dropFirst(prefix.count)
+        return suffix.isEmpty ? nil : String(suffix)
+    }
+
     var artistNames: String {
         (artists ?? []).map(\.name).joined(separator: ", ")
     }
@@ -592,6 +599,16 @@ struct SpotifySavedTrack: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case addedAt = "added_at"
         case track
+    }
+}
+
+struct SpotifySavedAlbum: Codable, Sendable {
+    let addedAt: String?
+    let album: SpotifyAlbum?
+
+    enum CodingKeys: String, CodingKey {
+        case addedAt = "added_at"
+        case album
     }
 }
 

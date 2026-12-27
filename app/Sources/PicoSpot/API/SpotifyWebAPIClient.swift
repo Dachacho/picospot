@@ -183,22 +183,51 @@ final class SpotifyWebAPIClient: Sendable {
         return components?.url
     }
 
+    static func likedAlbumsURL(offset: Int, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/albums"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "limit", value: "50"),
+            URLQueryItem(name: "offset", value: String(offset)),
+        ]
+        return components?.url
+    }
+
     private static func trackURI(from trackID: String) -> String {
         trackID.hasPrefix("spotify:") ? trackID : "spotify:track:\(trackID)"
     }
 
-    static func containsURL(trackID: String, baseURL: URL = baseURL) -> URL? {
-        // 2026 Spotify Web API migrated `/me/tracks/contains?ids=` -> `/me/library/contains?uris=`.
+    private static func albumURI(from albumID: String) -> String {
+        albumID.hasPrefix("spotify:") ? albumID : "spotify:album:\(albumID)"
+    }
+
+    static func libraryContainsURL(uri: String, baseURL: URL = baseURL) -> URL? {
+        // 2026 Spotify Web API migrated `/me/tracks/contains?ids=` and `/me/albums/contains?ids=` -> `/me/library/contains?uris=`.
         var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/library/contains"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "uris", value: trackURI(from: trackID))]
+        components?.queryItems = [URLQueryItem(name: "uris", value: uri)]
         return components?.url
     }
 
-    static func tracksMutationURL(trackID: String, baseURL: URL = baseURL) -> URL? {
-        // 2026 Spotify Web API migrated `PUT/DELETE /me/tracks?ids=` -> `PUT/DELETE /me/library?uris=`.
+    static func libraryMutationURL(uri: String, baseURL: URL = baseURL) -> URL? {
+        // 2026 Spotify Web API migrated `PUT/DELETE /me/tracks` and `/me/albums` -> `PUT/DELETE /me/library?uris=`.
         var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/library"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "uris", value: trackURI(from: trackID))]
+        components?.queryItems = [URLQueryItem(name: "uris", value: uri)]
         return components?.url
+    }
+
+    static func containsURL(trackID: String, baseURL: URL = baseURL) -> URL? {
+        libraryContainsURL(uri: trackURI(from: trackID), baseURL: baseURL)
+    }
+
+    static func tracksMutationURL(trackID: String, baseURL: URL = baseURL) -> URL? {
+        libraryMutationURL(uri: trackURI(from: trackID), baseURL: baseURL)
+    }
+
+    static func albumContainsURL(albumID: String, baseURL: URL = baseURL) -> URL? {
+        libraryContainsURL(uri: albumURI(from: albumID), baseURL: baseURL)
+    }
+
+    static func albumsMutationURL(albumID: String, baseURL: URL = baseURL) -> URL? {
+        libraryMutationURL(uri: albumURI(from: albumID), baseURL: baseURL)
     }
 
     /// Placeholder context URI emitted by the UI for Liked Songs rows; resolved to
@@ -384,6 +413,14 @@ final class SpotifyWebAPIClient: Sendable {
         return try Self.decode(Paging<SpotifySavedTrack>.self, from: data)
     }
 
+    func likedAlbums(offset: Int = 0) async throws -> Paging<SpotifySavedAlbum> {
+        guard let url = Self.likedAlbumsURL(offset: offset, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        return try Self.decode(Paging<SpotifySavedAlbum>.self, from: data)
+    }
+
     func trackIsLiked(trackID: String) async throws -> Bool {
         guard let url = Self.containsURL(trackID: trackID, baseURL: baseURL) else {
             throw SpotifyAPIError.invalidURL
@@ -402,6 +439,29 @@ final class SpotifyWebAPIClient: Sendable {
 
     func unlikeTrack(trackID: String) async throws {
         guard let url = Self.tracksMutationURL(trackID: trackID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        _ = try await execute(makeRequest(url: url, method: "DELETE"))
+    }
+
+    func albumIsSaved(albumID: String) async throws -> Bool {
+        guard let url = Self.albumContainsURL(albumID: albumID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        let values = try Self.decode([Bool].self, from: data)
+        return values.first ?? false
+    }
+
+    func saveAlbum(albumID: String) async throws {
+        guard let url = Self.albumsMutationURL(albumID: albumID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        _ = try await execute(makeRequest(url: url, method: "PUT"))
+    }
+
+    func unsaveAlbum(albumID: String) async throws {
+        guard let url = Self.albumsMutationURL(albumID: albumID, baseURL: baseURL) else {
             throw SpotifyAPIError.invalidURL
         }
         _ = try await execute(makeRequest(url: url, method: "DELETE"))
