@@ -548,6 +548,48 @@ import Testing
         #expect(page.itemList[1].addedAt == nil)
     }
 
+    @Test func likedAlbumsDecoding() throws {
+        let json = """
+        {
+          "items": [
+            {
+              "added_at": "2026-02-03T04:05:06Z",
+              "album": {
+                "id": "alb1",
+                "uri": "spotify:album:alb1",
+                "name": "Saved Album",
+                "artists": [{"name": "Artist D"}],
+                "images": [{"url": "https://img.example/alb1", "width": 64, "height": 64}],
+                "release_date": "2025-11-01",
+                "album_type": "album"
+              }
+            },
+            {
+              "added_at": null,
+              "album": null
+            }
+          ],
+          "next": null,
+          "total": 2
+        }
+        """
+
+        let page = try SpotifyWebAPIClient.decode(Paging<SpotifySavedAlbum>.self, from: Data(json.utf8))
+        #expect(page.itemList.count == 2)
+        #expect(page.total == 2)
+        #expect(page.next == nil)
+
+        let saved = page.itemList[0]
+        #expect(saved.addedAt == "2026-02-03T04:05:06Z")
+        #expect(saved.album?.id == "alb1")
+        #expect(saved.album?.albumIDFromURI == "alb1")
+        #expect(saved.album?.name == "Saved Album")
+        #expect(saved.album?.artistNames == "Artist D")
+        #expect(saved.album?.displayImageURL?.absoluteString == "https://img.example/alb1")
+        #expect(page.itemList[1].album == nil)
+        #expect(page.itemList[1].addedAt == nil)
+    }
+
     @Test func trackDecodingDefaultsMissingDurationAndHandlesNullID() throws {
         let json = """
         {"id": null, "uri": "spotify:local:foo", "name": "Local File"}
@@ -714,6 +756,13 @@ import Testing
         #expect(likedComponents.path == "/v1/me/tracks")
         #expect(likedItems["limit"] == "50")
         #expect(likedItems["offset"] == "100")
+
+        let likedAlbumsURL = try #require(SpotifyWebAPIClient.likedAlbumsURL(offset: 50))
+        let likedAlbumsComponents = try #require(URLComponents(url: likedAlbumsURL, resolvingAgainstBaseURL: false))
+        let likedAlbumsItems = Dictionary(uniqueKeysWithValues: (likedAlbumsComponents.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(likedAlbumsComponents.path == "/v1/me/albums")
+        #expect(likedAlbumsItems["limit"] == "50")
+        #expect(likedAlbumsItems["offset"] == "50")
     }
 
     @Test func playlistTracksURLFieldsProjection() throws {
@@ -740,6 +789,16 @@ import Testing
         let mutationComponents = try #require(URLComponents(url: mutationURL, resolvingAgainstBaseURL: false))
         #expect(mutationComponents.path == "/v1/me/library")
         #expect(mutationComponents.queryItems?.first(where: { $0.name == "uris" })?.value == "spotify:track:xyz")
+
+        let albumContainsURL = try #require(SpotifyWebAPIClient.albumContainsURL(albumID: "alb9"))
+        let albumContainsComponents = try #require(URLComponents(url: albumContainsURL, resolvingAgainstBaseURL: false))
+        #expect(albumContainsComponents.path == "/v1/me/library/contains")
+        #expect(albumContainsComponents.queryItems?.first(where: { $0.name == "uris" })?.value == "spotify:album:alb9")
+
+        let albumMutationURL = try #require(SpotifyWebAPIClient.albumsMutationURL(albumID: "alb9"))
+        let albumMutationComponents = try #require(URLComponents(url: albumMutationURL, resolvingAgainstBaseURL: false))
+        #expect(albumMutationComponents.path == "/v1/me/library")
+        #expect(albumMutationComponents.queryItems?.first(where: { $0.name == "uris" })?.value == "spotify:album:alb9")
 
         let playURL = try #require(SpotifyWebAPIClient.playURL(deviceID: "device-42"))
         let playComponents = try #require(URLComponents(url: playURL, resolvingAgainstBaseURL: false))
