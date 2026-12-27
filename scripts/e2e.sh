@@ -63,9 +63,22 @@ if exp - time.time() < 120:
     if tok.get("refresh_token"):
         creds["refresh_token"] = tok["refresh_token"]
     creds["token_expires_at"] = str(time.time() + tok.get("expires_in", 3600))
-    with open(CRED_PATH, "w") as f:
-        json.dump(creds, f)
-    os.chmod(CRED_PATH, 0o600)
+    # Atomic write: create a 0o600 temp file in the same directory, then replace.
+    cred_dir = os.path.dirname(CRED_PATH) or "."
+    tmp_path = os.path.join(cred_dir, f".credentials.tmp.{os.getpid()}.{time.time_ns()}")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(creds, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CRED_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+        raise
     print("[PASS] OAuth token refresh succeeded")
 else:
     print(f"[PASS] OAuth access token valid ({int(exp - time.time())}s remaining)")

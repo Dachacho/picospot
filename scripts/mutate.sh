@@ -156,8 +156,8 @@ MUTANTS = [
         15,
         "Models: drop 2026 playlist items.total decoding",
         "Sources/PicoSpot/API/SpotifyModels.swift",
-        "if let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {",
-        "if !__isMutant(15), let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {",
+        "if let items, items.total != nil {",
+        "if !__isMutant(15), let items, items.total != nil {",
         "SpotifyModelsTests",
     ),
     (
@@ -256,7 +256,46 @@ MUTANTS = [
         "        installKeyMonitor()\n        if !__isMutant(27) { advanceProgressToNow() }",
         "PopoverBehaviorTests/hiddenProgressCatchesUpAndClampsToDuration",
     ),
+    (
+        28,
+        "ArtworkCache: evict protected Now Playing artwork in LRU",
+        "Sources/PicoSpot/UI/ArtworkCache.swift",
+        "guard let evictIndex = recency.firstIndex(where: { $0 != protectedKey }) else {",
+        "guard let evictIndex = (__isMutant(28) ? (recency.isEmpty ? nil : 0) : recency.firstIndex(where: { $0 != protectedKey })) else {",
+        "ArtworkCacheTests",
+    ),
+    (
+        29,
+        "Soloist: default missing position_sync position_ms to 0",
+        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        'guard let posMs = uint32Value(posDict["position_ms"]) ?? uint32Value(json["position_ms"]) else {\n                return []\n            }',
+        'guard let posMs: UInt32 = __isMutant(29) ? (uint32Value(posDict["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0) : (uint32Value(posDict["position_ms"]) ?? uint32Value(json["position_ms"])) else {\n                return []\n            }',
+        "EngineBridgeLifecycleTests",
+    ),
+    (
+        30,
+        "KeychainStore: create credentials temp file with 0644 instead of 0600",
+        "Sources/PicoSpot/Auth/KeychainStore.swift",
+        "let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, 0o600)",
+        "let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, __isMutant(30) ? 0o644 : 0o600)",
+        "AuthAndAPIIntegrationTests",
+    ),
+    (
+        31,
+        "TrackRowView: bypass synchronous cached thumbnail fast-path",
+        "Sources/PicoSpot/UI/TrackRowView.swift",
+        "if let artworkURL, let cached = cache.cachedImage(for: artworkURL, maxPixelSize: 80) {",
+        "if !__isMutant(31), let artworkURL, let cached = cache.cachedImage(for: artworkURL, maxPixelSize: 80) {",
+        "PopoverBehaviorTests/trackRowUsesCachedThumbnailImmediatelyWithoutRefetching",
+    ),
 ]
+
+# Mutants whose failure mode is a long sleep/backoff that is expected to hit
+# the per-mutant timeout instead of exiting non-zero (mutant #12 triggers a
+# Retry-After sleep far longer than the timeout). Only these may count a
+# timeout as KILLED; any other timeout is reported separately as TIMEOUT and
+# fails the run.
+EXPECT_TIMEOUT_MUTANT_IDS = {12}
 
 RUNTIME_SWIFT = """import Foundation
 
@@ -460,7 +499,8 @@ def run_mutant(mutant):
     mid, name, _rel, _target, _repl, test_filter = mutant
     env = base_env.copy()
     env["PICOSPOT_MUTANT"] = str(mid)
-    timeout_s = 3 if "Retry-After" in name else 15
+    expects_timeout = mid in EXPECT_TIMEOUT_MUTANT_IDS or "Retry-After" in name
+    timeout_s = 3 if ("Retry-After" in name or expects_timeout) else 15
     try:
         res = subprocess.run(
             make_test_cmd(test_filter),
@@ -471,7 +511,7 @@ def run_mutant(mutant):
             timeout=timeout_s,
         )
         if res.returncode != 0:
-            return (mid, name, True, False)
+            return (mid, name, "KILLED", False)
         # Safety net: verify against full unfiltered suite before declaring SURVIVED.
         res_full = subprocess.run(
             make_test_cmd(),
@@ -481,9 +521,13 @@ def run_mutant(mutant):
             stderr=subprocess.DEVNULL,
             timeout=25,
         )
-        return (mid, name, res_full.returncode != 0, False)
+        if res_full.returncode != 0:
+            return (mid, name, "KILLED", False)
+        return (mid, name, "SURVIVED", False)
     except subprocess.TimeoutExpired:
-        return (mid, name, True, True)
+        if expects_timeout:
+            return (mid, name, "KILLED", True)
+        return (mid, name, "TIMEOUT", False)
 
 
 t_run0 = time.monotonic()
@@ -494,11 +538,15 @@ t_run = time.monotonic() - t_run0
 results.sort(key=lambda r: r[0])
 killed = 0
 survived = []
-for mid, name, was_killed, timed_out in results:
-    if was_killed:
+timed_out = []
+for mid, name, status, expected_timeout in results:
+    if status == "KILLED":
         killed += 1
-        suffix = " (timeout)" if timed_out else ""
+        suffix = " (expected timeout)" if expected_timeout else ""
         print(f"[{mid:02d}/{len(MUTANTS)}] KILLED   - {name}{suffix}")
+    elif status == "TIMEOUT":
+        timed_out.append(name)
+        print(f"[{mid:02d}/{len(MUTANTS)}] TIMEOUT  - {name} (unexpected timeout; not counted as killed)")
     else:
         survived.append(name)
         print(f"[{mid:02d}/{len(MUTANTS)}] SURVIVED - {name}")
@@ -513,5 +561,10 @@ if survived:
     print("Surviving mutants:")
     for s in survived:
         print(f"  - {s}")
+if timed_out:
+    print("Unexpected timeouts (not counted as killed):")
+    for t in timed_out:
+        print(f"  - {t}")
+if survived or timed_out:
     sys.exit(1)
 EOF
