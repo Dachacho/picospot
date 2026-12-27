@@ -132,7 +132,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         let cache = ArtworkCache(session: session)
         var actions = PopoverActions(
             onSignIn: { _, _ in },
-            onPlayTrack: { _, _, _, _ in },
+            onPlayTrack: { _, _, _, _, _ in },
             onPlayContext: { _ in },
             onPlayPause: {},
             onPrevious: {},
@@ -501,7 +501,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         }
         var played: String?
         let (vc, session) = makeController { actions in
-            actions.onPlayTrack = { track, _, _, _ in played = track.uri }
+            actions.onPlayTrack = { track, _, _, _, _ in played = track.uri }
         }
         let window = makeWindow(for: vc)
         defer {
@@ -756,7 +756,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         mockLibrary()
         var played: [String] = []
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { track, contextURI, _, _ in played = [track.uri, contextURI ?? ""] }
+            actions.onPlayTrack = { track, contextURI, _, _, _ in played = [track.uri, contextURI ?? ""] }
         })
         defer {
             vc.handlePopoverClosed()
@@ -860,9 +860,11 @@ private final class PopoverTestCounter: @unchecked Sendable {
             return (response, Data(#"{"items":[],"next":null}"#.utf8))
         }
 
-        var played: (SpotifyTrack, String?, [String]?)?
+        var played: (SpotifyTrack, String?, [String]?, Int?)?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { track, contextURI, uris, _ in played = (track, contextURI, uris) }
+            actions.onPlayTrack = { track, contextURI, uris, offsetPosition, _ in
+                played = (track, contextURI, uris, offsetPosition)
+            }
         })
         defer {
             vc.handlePopoverClosed()
@@ -879,7 +881,8 @@ private final class PopoverTestCounter: @unchecked Sendable {
 
         let result = try #require(played)
         #expect(result.0.uri == "spotify:track:t1")
-        #expect(result.1 == nil)
+        #expect(result.1 == SpotifyWebAPIClient.likedSongsContextSentinel)
+        #expect(result.3 == 1)
         let uris = try #require(result.2)
         #expect(uris.count == 50)
         #expect(Set(uris).count == 50)
@@ -890,11 +893,60 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(uris == expected)
     }
 
+    @Test func likedSongActivationWithShuffleOnWrapsFallbackURIsAcrossLoadedTracks() async throws {
+        var items: [String] = []
+        for index in 0..<50 {
+            let track = #"{"id":"t\#(index)","uri":"spotify:track:t\#(index)","name":"Track \#(index)","duration_ms":1000}"#
+            items.append(#"{"track":\#(track)}"#)
+        }
+        let likedBody = #"{"items":[\#(items.joined(separator: ","))],"next":"https://api.spotify.com/v1/me/tracks?offset=50&limit=50"}"#
+        PopoverMockURLProtocol.reset { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/v1/me/tracks" {
+                return (response, Data(likedBody.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+
+        var played: (SpotifyTrack, String?, [String]?, Int?)?
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { track, contextURI, uris, offsetPosition, _ in
+                played = (track, contextURI, uris, offsetPosition)
+            }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.setShuffleRepeat(shuffle: true, repeatMode: .off)
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 50 }
+
+        // Press Up from row 0 to wrap to row 49 (last track on page 1) and activate it.
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 126))
+        #expect(vc.debugSelectedRow == 49)
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+
+        let result = try #require(played)
+        #expect(result.0.uri == "spotify:track:t49")
+        #expect(result.1 == SpotifyWebAPIClient.likedSongsContextSentinel)
+        #expect(result.3 == 49)
+        let uris = try #require(result.2)
+        // Even in the fallback URI list, activating row 49 with shuffle ON wraps
+        // around to include tracks 0..48 instead of collapsing to a 1-track list.
+        #expect(uris.count == 50)
+        #expect(uris.first == "spotify:track:t49")
+        #expect(uris[1] == "spotify:track:t0")
+        #expect(uris.last == "spotify:track:t48")
+    }
+
     @Test func playlistTrackActivationKeepsContextURIAndNilContinuation() async throws {
         mockLibrary()
         var played: (SpotifyTrack, String?, [String]?)?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { track, contextURI, uris, _ in played = (track, contextURI, uris) }
+            actions.onPlayTrack = { track, contextURI, uris, _, _ in played = (track, contextURI, uris) }
         })
         defer {
             vc.handlePopoverClosed()
@@ -996,7 +1048,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         }
         var played: (SpotifyTrack, String?, [String]?)?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { track, contextURI, uris, _ in played = (track, contextURI, uris) }
+            actions.onPlayTrack = { track, contextURI, uris, _, _ in played = (track, contextURI, uris) }
         })
         defer {
             vc.handlePopoverClosed()
@@ -2061,7 +2113,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         }
         var failPlayback: (() -> Void)?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { _, _, _, onFailure in failPlayback = onFailure }
+            actions.onPlayTrack = { _, _, _, _, onFailure in failPlayback = onFailure }
         })
         defer {
             vc.handlePopoverClosed()
@@ -3056,7 +3108,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         }
         var played: [String] = []
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { track, _, _, _ in played.append(track.uri) }
+            actions.onPlayTrack = { track, _, _, _, _ in played.append(track.uri) }
         })
         defer {
             vc.handlePopoverClosed()

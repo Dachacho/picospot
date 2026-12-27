@@ -201,6 +201,24 @@ final class SpotifyWebAPIClient: Sendable {
         return components?.url
     }
 
+    /// Placeholder context URI emitted by the UI for Liked Songs rows; resolved to
+    /// `spotify:user:<id>:collection` via `GET /v1/me` before calling `/v1/me/player/play`.
+    static let likedSongsContextSentinel = "spotify:collection"
+
+    static func currentUserURL(baseURL: URL = baseURL) -> URL? {
+        baseURL.appendingPathComponent("v1/me")
+    }
+
+    static func shuffleURL(state: Bool, deviceID: String? = nil, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/player/shuffle"), resolvingAgainstBaseURL: false)
+        var items = [URLQueryItem(name: "state", value: state ? "true" : "false")]
+        if let deviceID, !deviceID.isEmpty {
+            items.append(URLQueryItem(name: "device_id", value: deviceID))
+        }
+        components?.queryItems = items
+        return components?.url
+    }
+
     static func playURL(deviceID: String, baseURL: URL = baseURL) -> URL? {
         var components = URLComponents(url: baseURL.appendingPathComponent("v1/me/player/play"), resolvingAgainstBaseURL: false)
         components?.queryItems = [URLQueryItem(name: "device_id", value: deviceID)]
@@ -389,14 +407,34 @@ final class SpotifyWebAPIClient: Sendable {
         _ = try await execute(makeRequest(url: url, method: "DELETE"))
     }
 
-    func play(deviceID: String, contextURI: String? = nil, uris: [String]? = nil, offsetURI: String? = nil) async throws {
+    func currentUser() async throws -> SpotifyUserProfile {
+        try await get(Self.currentUserURL(baseURL: baseURL))
+    }
+
+    func setShuffle(_ state: Bool, deviceID: String? = nil) async throws {
+        guard let url = Self.shuffleURL(state: state, deviceID: deviceID, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        _ = try await execute(makeRequest(url: url, method: "PUT"))
+    }
+
+    func play(deviceID: String, contextURI: String? = nil, uris: [String]? = nil,
+              offsetURI: String? = nil, offsetPosition: Int? = nil) async throws {
         guard let url = Self.playURL(deviceID: deviceID, baseURL: baseURL) else {
             throw SpotifyAPIError.invalidURL
+        }
+        let offset: SpotifyPlaybackOffset?
+        if let offsetURI {
+            offset = SpotifyPlaybackOffset(uri: offsetURI)
+        } else if let offsetPosition {
+            offset = SpotifyPlaybackOffset(position: offsetPosition)
+        } else {
+            offset = nil
         }
         let payload = SpotifyPlaybackRequest(
             contextURI: contextURI,
             uris: uris,
-            offset: offsetURI.map { SpotifyPlaybackOffset(uri: $0) }
+            offset: offset
         )
         var request = makeRequest(url: url, method: "PUT")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

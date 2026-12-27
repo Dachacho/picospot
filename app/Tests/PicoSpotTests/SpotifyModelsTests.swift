@@ -745,6 +745,16 @@ import Testing
         let playComponents = try #require(URLComponents(url: playURL, resolvingAgainstBaseURL: false))
         #expect(playComponents.path == "/v1/me/player/play")
         #expect(playComponents.queryItems?.first(where: { $0.name == "device_id" })?.value == "device-42")
+
+        let shuffleURL = try #require(SpotifyWebAPIClient.shuffleURL(state: true, deviceID: "device-42"))
+        let shuffleComponents = try #require(URLComponents(url: shuffleURL, resolvingAgainstBaseURL: false))
+        #expect(shuffleComponents.path == "/v1/me/player/shuffle")
+        #expect(shuffleComponents.queryItems?.first(where: { $0.name == "state" })?.value == "true")
+        #expect(shuffleComponents.queryItems?.first(where: { $0.name == "device_id" })?.value == "device-42")
+
+        let profile = SpotifyUserProfile(id: "alice", uri: "spotify:user:alice")
+        #expect(profile.likedSongsCollectionURI == "spotify:user:alice:collection")
+        #expect(SpotifyUserProfile(id: "  ", uri: nil).likedSongsCollectionURI == nil)
     }
 
     @Test func retryDelayParsing() throws {

@@ -801,6 +801,7 @@ final class EngineBridge {
     func setShuffle(_ enabled: Bool) -> Bool {
         guard isConnected else { return false }
         sendCommand("set_shuffle", extra: ["enabled": enabled])
+        lastShuffle = enabled
         return true
     }
 

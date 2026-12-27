@@ -595,8 +595,26 @@ struct SpotifySavedTrack: Codable, Sendable {
     }
 }
 
-struct SpotifyPlaybackOffset: Codable, Sendable {
+struct SpotifyUserProfile: Codable, Sendable, Equatable {
+    let id: String
     let uri: String?
+
+    /// Native Spotify Connect context URI for the user's full Liked Songs collection.
+    var likedSongsCollectionURI: String? {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return "spotify:user:\(trimmed):collection"
+    }
+}
+
+struct SpotifyPlaybackOffset: Codable, Sendable, Equatable {
+    let uri: String?
+    let position: Int?
+
+    init(uri: String? = nil, position: Int? = nil) {
+        self.uri = uri
+        self.position = position
+    }
 }
 
 struct SpotifyPlaybackRequest: Codable, Sendable {

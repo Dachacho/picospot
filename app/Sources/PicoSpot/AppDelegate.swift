@@ -153,6 +153,167 @@ final class LikeCoalescer {
     }
 }
 
+/// Preserves user-enabled shuffle across `PUT /v1/me/player/play` and Soloist
+/// `play` transitions. Spotify Connect resets shuffle when starting a new play
+/// request and pushes a transient `options_changed { shuffle: false }` before
+/// the follow-up `setShuffle(true)` settles; this coordinator suppresses that
+/// transient dip while still respecting explicit user toggles and external
+/// changes outside a playback transition.
+@MainActor
+final class ShufflePersistenceCoordinator {
+    struct PlaybackToken: Equatable {
+        let id: UInt64
+        let shouldRestoreShuffle: Bool
+        let generation: UInt64
+    }
+
+    private struct PendingRestore {
+        let tokenID: UInt64
+        let generation: UInt64
+    }
+
+    private let settleWindow: Duration
+    private(set) var isShuffleEnabled = false
+    private var userToggleGeneration: UInt64 = 0
+    private var nextTokenID: UInt64 = 0
+    private var pendingRestore: PendingRestore?
+    private var settleTask: Task<Void, Never>?
+
+    var hasPendingRestore: Bool { pendingRestore != nil }
+
+    init(settleWindow: Duration = .milliseconds(1500)) {
+        self.settleWindow = settleWindow
+    }
+
+    func userDidSetShuffle(_ enabled: Bool) {
+        userToggleGeneration += 1
+        settleTask?.cancel()
+        settleTask = nil
+        pendingRestore = nil
+        isShuffleEnabled = enabled
+    }
+
+    func beginPlayback() -> PlaybackToken {
+        nextTokenID += 1
+        let id = nextTokenID
+        let generation = userToggleGeneration
+        guard isShuffleEnabled else {
+            return PlaybackToken(id: id, shouldRestoreShuffle: false, generation: generation)
+        }
+        settleTask?.cancel()
+        settleTask = nil
+        pendingRestore = PendingRestore(tokenID: id, generation: generation)
+        return PlaybackToken(id: id, shouldRestoreShuffle: true, generation: generation)
+    }
+
+    func shouldRestoreShuffle(for token: PlaybackToken) -> Bool {
+        token.shouldRestoreShuffle && token.generation == userToggleGeneration
+    }
+
+    func finishPlaybackRestore(for token: PlaybackToken, succeeded: Bool) {
+        guard pendingRestore?.tokenID == token.id else { return }
+        settleTask?.cancel()
+        settleTask = nil
+        guard succeeded, token.generation == userToggleGeneration else {
+            pendingRestore = nil
+            return
+        }
+        let delay = settleWindow
+        let tokenID = token.id
+        settleTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            self?.clearPendingRestoreIfMatching(tokenID: tokenID)
+        }
+    }
+
+    /// Reconciles an incoming engine shuffle state. Returns `nil` when a
+    /// transient `false` during an active playback restore should be ignored.
+    func reconcileEngineShuffle(_ engineShuffle: Bool) -> Bool? {
+        if let pending = pendingRestore, pending.generation == userToggleGeneration {
+            if !engineShuffle {
+                return nil
+            }
+            settleTask?.cancel()
+            settleTask = nil
+            pendingRestore = nil
+            isShuffleEnabled = true
+            return true
+        }
+        isShuffleEnabled = engineShuffle
+        return engineShuffle
+    }
+
+    func reset() {
+        userToggleGeneration += 1
+        settleTask?.cancel()
+        settleTask = nil
+        pendingRestore = nil
+        isShuffleEnabled = false
+    }
+
+    private func clearPendingRestoreIfMatching(tokenID: UInt64) {
+        guard pendingRestore?.tokenID == tokenID else { return }
+        pendingRestore = nil
+        settleTask = nil
+    }
+}
+
+/// Pure coordinator for starting track playback via the Spotify Web API with
+/// native Liked Songs collection context resolution (`spotify:user:<id>:collection`)
+/// and graceful fallback to `offset.position` and `uris`.
+@MainActor
+enum PlaybackStarter {
+    static func playTrackViaWebAPI(
+        trackURI: String,
+        contextURI: String?,
+        fallbackURIs: [String]?,
+        offsetPosition: Int?,
+        resolveCollectionURI: () async -> String?,
+        playContextWithURI: (_ contextURI: String, _ offsetURI: String) async throws -> Void,
+        playContextWithPosition: (_ contextURI: String, _ offsetPosition: Int) async throws -> Void,
+        playURIs: (_ uris: [String]) async throws -> Void
+    ) async throws -> Bool {
+        if contextURI == SpotifyWebAPIClient.likedSongsContextSentinel {
+            if let collectionURI = await resolveCollectionURI(), !collectionURI.isEmpty {
+                do {
+                    try await playContextWithURI(collectionURI, trackURI)
+                    return true
+                } catch {
+                    if let offsetPosition {
+                        do {
+                            try await playContextWithPosition(collectionURI, offsetPosition)
+                            return true
+                        } catch {
+                            fputs("[PicoSpot] Liked Songs collection play failed (\(error.localizedDescription)); falling back to URIs\n", stderr)
+                        }
+                    } else {
+                        fputs("[PicoSpot] Liked Songs collection play failed (\(error.localizedDescription)); falling back to URIs\n", stderr)
+                    }
+                }
+            }
+            if let fallbackURIs, fallbackURIs.count > 1 {
+                try await playURIs(fallbackURIs)
+                return true
+            }
+            return false
+        }
+
+        if let contextURI {
+            try await playContextWithURI(contextURI, trackURI)
+            return true
+        }
+        if let fallbackURIs, fallbackURIs.count > 1 {
+            try await playURIs(fallbackURIs)
+            return true
+        }
+        return false
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let artworkCache = ArtworkCache.shared
@@ -160,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let api: SpotifyWebAPIClient
     private let mediaKeys = MediaKeyController()
     private let likeCoalescer = LikeCoalescer()
+    private let shuffleCoordinator = ShufflePersistenceCoordinator()
     private let popoverToggleGuard = PopoverToggleGuard()
 
     private var engine: EngineBridge?
@@ -170,6 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private var isSignedIn = false
     private var deviceID: String?
+    private var likedSongsCollectionURI: String?
     private var soloistLoggedIn = false
     private var currentTrack: EngineTrack?
     private var playbackState: PlaybackState = .stopped
@@ -331,8 +494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.signInGeneration += 1
                 self.popoverVC.setOnboardingBusy(false)
             },
-            onPlayTrack: { [weak self] track, contextURI, uris, onFailure in
-                self?.playTrack(track, contextURI: contextURI, uris: uris, onFailure: onFailure)
+            onPlayTrack: { [weak self] track, contextURI, uris, offsetPosition, onFailure in
+                self?.playTrack(track, contextURI: contextURI, uris: uris, offsetPosition: offsetPosition, onFailure: onFailure)
             },
             onPlayContext: { [weak self] uri in self?.playContext(uri) },
             onPlayPause: { [weak self] in self?.engine?.playPause() },
@@ -550,11 +713,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         signInGeneration += 1
         isSignedIn = false
         deviceID = nil
+        likedSongsCollectionURI = nil
         soloistLoggedIn = false
         currentTrack = nil
         playbackState = .stopped
         positionMs = 0
         durationMs = 0
+        shuffle = false
+        shuffleCoordinator.reset()
         isLiked = false
         engineNotice = nil
         likedCheckTask?.cancel()
@@ -683,10 +849,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             engine?.updateInitialVolume(newVolume)
 
         case .modesChanged(let newShuffle, let newRepeat):
-            shuffle = newShuffle
+            let effectiveShuffle = shuffleCoordinator.reconcileEngineShuffle(newShuffle) ?? shuffle
+            shuffle = effectiveShuffle
             repeatMode = newRepeat
-            popoverVC.setShuffleRepeat(shuffle: newShuffle, repeatMode: newRepeat)
-            mediaKeys.setShuffle(newShuffle)
+            popoverVC.setShuffleRepeat(shuffle: effectiveShuffle, repeatMode: newRepeat)
+            mediaKeys.setShuffle(effectiveShuffle)
             mediaKeys.setRepeatMode(newRepeat)
 
         case .deviceChanged(let deviceName, let isActive):
@@ -712,62 +879,137 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: Playback Actions
 
+    private func resolveLikedSongsCollectionURI() async -> String? {
+        if let cached = likedSongsCollectionURI, !cached.isEmpty {
+            return cached
+        }
+        do {
+            let profile = try await api.currentUser()
+            if let uri = profile.likedSongsCollectionURI {
+                likedSongsCollectionURI = uri
+                return uri
+            }
+        } catch {
+            fputs("[PicoSpot] Failed to resolve current user profile for Liked Songs collection: \(error.localizedDescription)\n", stderr)
+        }
+        return nil
+    }
+
+    private func restoreShuffleAfterWebAPIPlay(token: ShufflePersistenceCoordinator.PlaybackToken,
+                                               deviceID: String) async {
+        guard shuffleCoordinator.shouldRestoreShuffle(for: token) else {
+            shuffleCoordinator.finishPlaybackRestore(for: token, succeeded: false)
+            return
+        }
+        var restored = false
+        do {
+            try await api.setShuffle(true, deviceID: deviceID)
+            restored = true
+        } catch {
+            fputs("[PicoSpot] Web API shuffle restore failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
+            if shuffleCoordinator.shouldRestoreShuffle(for: token) {
+                restored = engine?.setShuffle(true) ?? false
+            }
+        }
+        shuffleCoordinator.finishPlaybackRestore(for: token, succeeded: restored)
+    }
+
     private func playTrack(_ track: SpotifyTrack, contextURI: String?, uris: [String]?,
+                           offsetPosition: Int? = nil,
                            onFailure: @escaping () -> Void) {
         let uri = track.uri
+        let shuffleToken = shuffleCoordinator.beginPlayback()
         if let deviceID, !deviceID.isEmpty, soloistLoggedIn {
             Task { [weak self] in
                 guard let self else { return }
                 do {
-                    if let contextURI {
-                        try await self.api.play(deviceID: deviceID, contextURI: contextURI, offsetURI: uri)
-                    } else if let uris, uris.count > 1 {
-                        try await self.api.play(deviceID: deviceID, uris: uris)
+                    let playedViaAPI = try await PlaybackStarter.playTrackViaWebAPI(
+                        trackURI: uri,
+                        contextURI: contextURI,
+                        fallbackURIs: uris,
+                        offsetPosition: offsetPosition,
+                        resolveCollectionURI: { [weak self] in
+                            await self?.resolveLikedSongsCollectionURI()
+                        },
+                        playContextWithURI: { context, offsetURI in
+                            try await self.api.play(deviceID: deviceID, contextURI: context, offsetURI: offsetURI)
+                        },
+                        playContextWithPosition: { context, position in
+                            try await self.api.play(deviceID: deviceID, contextURI: context, offsetPosition: position)
+                        },
+                        playURIs: { uris in
+                            try await self.api.play(deviceID: deviceID, uris: uris)
+                        }
+                    )
+                    if playedViaAPI {
+                        await self.restoreShuffleAfterWebAPIPlay(token: shuffleToken, deviceID: deviceID)
                     } else {
-                        self.playDirectly(uri: uri, onFailure: onFailure)
+                        self.playDirectly(uri: uri, shuffleToken: shuffleToken, onFailure: onFailure)
                     }
                 } catch {
                     fputs("[PicoSpot] Web API play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
-                    self.playDirectly(uri: uri, onFailure: onFailure)
+                    self.playDirectly(uri: uri, shuffleToken: shuffleToken, onFailure: onFailure)
                 }
             }
         } else {
-            playDirectly(uri: uri, onFailure: onFailure)
+            playDirectly(uri: uri, shuffleToken: shuffleToken, onFailure: onFailure)
         }
     }
 
     private func playContext(_ uri: String) {
+        let shuffleToken = shuffleCoordinator.beginPlayback()
         if let deviceID, !deviceID.isEmpty, soloistLoggedIn {
             Task { [weak self] in
                 guard let self else { return }
                 do {
                     try await self.api.play(deviceID: deviceID, contextURI: uri)
+                    await self.restoreShuffleAfterWebAPIPlay(token: shuffleToken, deviceID: deviceID)
                 } catch {
                     fputs("[PicoSpot] Web API context play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
-                    self.playDirectly(uri: uri)
+                    self.playDirectly(uri: uri, shuffleToken: shuffleToken)
                 }
             }
         } else {
-            playDirectly(uri: uri)
+            playDirectly(uri: uri, shuffleToken: shuffleToken)
         }
     }
 
-    private func playDirectly(uri: String, onFailure: (() -> Void)? = nil) {
+    private func playDirectly(uri: String,
+                              shuffleToken: ShufflePersistenceCoordinator.PlaybackToken? = nil,
+                              onFailure: (() -> Void)? = nil) {
         guard let engine, engine.isConnected else {
+            if let shuffleToken {
+                shuffleCoordinator.finishPlaybackRestore(for: shuffleToken, succeeded: false)
+            }
             if engineNotice == nil { engineNotice = .needsKey }
             showEngineNotice()
             onFailure?()
             return
         }
         guard soloistLoggedIn else {
+            if let shuffleToken {
+                shuffleCoordinator.finishPlaybackRestore(for: shuffleToken, succeeded: false)
+            }
             engineNotice = .pairing
             showEngineNotice()
             onFailure?()
             return
         }
         if !engine.playURI(uri) {
+            if let shuffleToken {
+                shuffleCoordinator.finishPlaybackRestore(for: shuffleToken, succeeded: false)
+            }
             popoverVC.showError("Could not send playback command to Soloist.")
             onFailure?()
+            return
+        }
+        if let shuffleToken {
+            if shuffleCoordinator.shouldRestoreShuffle(for: shuffleToken) {
+                let restored = engine.setShuffle(true)
+                shuffleCoordinator.finishPlaybackRestore(for: shuffleToken, succeeded: restored)
+            } else {
+                shuffleCoordinator.finishPlaybackRestore(for: shuffleToken, succeeded: false)
+            }
         }
     }
 
@@ -780,10 +1022,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func setShuffle(_ enabled: Bool) {
+        shuffleCoordinator.userDidSetShuffle(enabled)
         shuffle = enabled
         popoverVC.setShuffleRepeat(shuffle: enabled, repeatMode: repeatMode)
         mediaKeys.setShuffle(enabled)
-        engine?.setShuffle(enabled)
+        if engine?.setShuffle(enabled) != true, isSignedIn {
+            let deviceID = self.deviceID
+            Task { [weak self] in
+                guard let self else { return }
+                try? await self.api.setShuffle(enabled, deviceID: deviceID)
+            }
+        }
     }
 
     private func toggleShuffle() {
