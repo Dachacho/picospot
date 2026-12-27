@@ -1611,7 +1611,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
 
         vc.handlePopoverWillShow()
         menu.performActionForItem(at: 0)
-        try await waitUntil { vc.debugBannerText == "Switched to Desk" }
+        try await waitUntil { vc.debugBannerText == "Connecting to Desk…" }
         #expect(!vc.debugBannerIsError)
 
         let transferRequest = try #require(PopoverMockURLProtocol.requests.last(where: {
@@ -1707,7 +1707,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         let failedMenu = await vc.debugFetchDeviceMenu()
         #expect(failedMenu == nil)
         #expect(vc.debugBannerIsError)
-        #expect(vc.debugBannerText.contains("Devices unavailable"))
+        #expect(vc.debugBannerText == "Spotify couldn't complete that request. Please try again.")
     }
 
     // MARK: Pass 2 — Track context menu & Now Playing artist link
@@ -2828,5 +2828,376 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(row.debugThumbnail != nil)
         #expect(row.debugThumbnail?.size.width == 80)
         #expect(imageRequests.count == requestsAfterWarmup)
+    }
+
+    // MARK: Wave 2 — resilient notices, search UX, Connect, accessibility
+
+    @Test func persistentNoticeSurvivesTransientErrorAndEmptyErrorClears() async throws {
+        mockLibrary()
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.showPersistentNotice("Engine disconnected", style: .error, actionTitle: "Retry", action: {})
+        #expect(vc.debugBannerText == "Engine disconnected")
+        #expect(vc.debugBannerIsError)
+
+        // A search (and its success-path showError("")) must not wipe the persistent notice.
+        vc.debugSetSearchText("album")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 2 }
+        #expect(vc.debugBannerText == "Engine disconnected")
+        #expect(vc.debugBannerIsError)
+
+        // A transient error temporarily overrides; clearing it reveals the persistent notice again.
+        vc.showError("Transient failure")
+        #expect(vc.debugBannerText == "Transient failure")
+        vc.showError("")
+        #expect(vc.debugBannerText == "Engine disconnected")
+
+        // Successful library loads also only clear transient errors.
+        vc.debugSetSearchText("")
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 1 }
+        #expect(vc.debugBannerText == "Engine disconnected")
+
+        vc.clearPersistentNotice()
+        #expect(vc.debugBannerText.isEmpty)
+    }
+
+    @Test func toastPillOverlaysWithoutReflowingListAndClearsOnClose() async throws {
+        mockLibrary()
+        let (vc, session) = makeController()
+        let window = makeWindow(for: vc)
+        defer {
+            window.close()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+        vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .liked)
+        try await waitUntil { vc.debugRowCount == 1 }
+        vc.view.layoutSubtreeIfNeeded()
+        #expect(!vc.debugIsToastVisible)
+        #expect(vc.debugToastText.isEmpty)
+
+        let errorFrameBefore = vc.debugErrorContainerFrame
+        let scrollFrameBefore = vc.debugScrollViewFrame
+        let rowCountBefore = vc.debugRowCount
+        var undoCount = 0
+        vc.showToast("Removed", actionTitle: "Undo", action: { undoCount += 1 }, autoDismissSeconds: 10)
+        vc.view.layoutSubtreeIfNeeded()
+        #expect(vc.debugIsToastVisible)
+        #expect(vc.debugToastText == "Removed")
+        #expect(vc.debugBannerText.isEmpty)
+        #expect(vc.debugErrorContainerFrame == errorFrameBefore)
+        #expect(vc.debugScrollViewFrame == scrollFrameBefore)
+        #expect(vc.debugRowCount == rowCountBefore)
+
+        let undoButton = try #require(vc.view.descendant(NSButton.self) { $0.title == "Undo" })
+        undoButton.performClick(nil)
+        #expect(undoCount == 1)
+        #expect(!vc.debugIsToastVisible)
+        #expect(vc.debugErrorContainerFrame == errorFrameBefore)
+        #expect(vc.debugScrollViewFrame == scrollFrameBefore)
+
+        vc.showToast("Brief", autoDismissSeconds: 0.02)
+        #expect(vc.debugIsToastVisible)
+        try await waitUntil { !vc.debugIsToastVisible }
+
+        vc.showToast("Copied", autoDismissSeconds: 10)
+        #expect(vc.debugIsToastVisible)
+        vc.handlePopoverClosed()
+        #expect(!vc.debugIsToastVisible)
+        #expect(vc.debugToastText.isEmpty)
+    }
+
+    @Test func searchPreservesRowsWhileLoadingAndCachesUntilClose() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let searchCalls = PopoverTestCounter()
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/search" {
+                searchCalls.increment()
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "q" })?.value ?? ""
+                if query == "beta" {
+                    _ = gate.wait(timeout: .now() + 5)
+                    return (response, Data(#"{"tracks":{"items":[{"id":"b1","uri":"spotify:track:b1","name":"Beta One","duration_ms":1000},{"id":"b2","uri":"spotify:track:b2","name":"Beta Two","duration_ms":1000}]}}"#.utf8))
+                }
+                return (response, Data(#"{"tracks":{"items":[{"id":"a1","uri":"spotify:track:a1","name":"Alpha One","duration_ms":1000},{"id":"a2","uri":"spotify:track:a2","name":"Alpha Two","duration_ms":1000}]}}"#.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            gate.signal()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugSetSearchText("alpha")
+        try await waitUntil {
+            vc.debugIsSearching && vc.debugRowTrackURIs() == ["spotify:track:a1", "spotify:track:a2"]
+        }
+        #expect(vc.debugRowCount == 4)
+        #expect(vc.debugScrollViewAlpha == 1.0)
+        #expect(searchCalls.count == 1)
+
+        // Starting the next query keeps prior rows visible, dimmed, until the response arrives.
+        vc.debugSetSearchText("beta")
+        #expect(vc.debugRowCount == 4)
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:a1", "spotify:track:a2"])
+        #expect(vc.debugScrollViewAlpha == 0.55)
+        try await waitUntil {
+            PopoverMockURLProtocol.requests.contains { request in
+                guard request.url?.path == "/v1/search" else { return false }
+                return URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "q" })?.value == "beta"
+            }
+        }
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:a1", "spotify:track:a2"])
+        #expect(vc.debugScrollViewAlpha == 0.55)
+
+        gate.signal()
+        try await waitUntil {
+            vc.debugRowTrackURIs() == ["spotify:track:b1", "spotify:track:b2"]
+        }
+        #expect(vc.debugRowCount == 4)
+        #expect(vc.debugScrollViewAlpha == 1.0)
+        let requestsAfterBeta = searchCalls.count
+
+        // Repeat query within the session is served from cache without a network call.
+        vc.debugSetSearchText("  Alpha  ")
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:a1", "spotify:track:a2"])
+        #expect(vc.debugScrollViewAlpha == 1.0)
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(searchCalls.count == requestsAfterBeta)
+        #expect(vc.debugSearchCacheCount == 2)
+
+        // Closing clears the cache so no query data lingers; reopening refetches.
+        vc.handlePopoverClosed()
+        #expect(vc.debugSearchCacheCount == 0)
+        vc.handlePopoverWillShow()
+        vc.debugSetSearchText("alpha")
+        try await waitUntil {
+            vc.debugRowTrackURIs() == ["spotify:track:a1", "spotify:track:a2"]
+        }
+        try await waitUntil { searchCalls.count == requestsAfterBeta + 1 }
+    }
+
+    @Test func searchPrefersAuthoritativeBestMatchAndDeduplicates() async throws {
+        let trackSearch = #"""
+        {
+          "best_match":{"type":"track","item":{"id":"t2","uri":"spotify:track:t2","name":"Best Track","duration_ms":1000,"artists":[{"name":"Artist"}]}},
+          "tracks":{"items":[
+            {"id":"t1","uri":"spotify:track:t1","name":"Other Track","duration_ms":1000},
+            {"id":"t2","uri":"spotify:track:t2","name":"Best Track","duration_ms":1000}
+          ]},
+          "artists":{"items":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Some Artist"}]}
+        }
+        """#
+        let playlistSearch = #"""
+        {
+          "best_match":{"type":"playlist","item":{"id":"p1","name":"Best Mix","items":{"total":2}}},
+          "playlists":{"items":[
+            {"id":"p1","name":"Best Mix","items":{"total":2}},
+            {"id":"p2","name":"Other Mix","items":{"total":1}}
+          ]}
+        }
+        """#
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/search" {
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "q" })?.value ?? ""
+                return (response, Data((query == "mix" ? playlistSearch : trackSearch).utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugSetSearchText("best")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 6 }
+        // Top Result is Spotify's best_match track and its exact duplicate is removed from Songs.
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:t2", "spotify:track:t1"])
+        #expect(vc.debugRowTitleText(at: 1) == "Best Track")
+        #expect(vc.debugRowTitleText(at: 3) == "Other Track")
+        #expect(vc.debugRowTitleText(at: 5) == "Some Artist")
+        #expect(vc.debugBannerText.isEmpty)
+
+        vc.debugSetSearchText("mix")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 4 }
+        #expect(vc.debugRowTitleText(at: 1) == "Best Mix")
+        #expect(vc.debugRowTitleText(at: 3) == "Other Mix")
+        #expect(vc.debugBannerText.isEmpty)
+    }
+
+    @Test func rightClickSelectsRowWithoutActivatingPlayback() async throws {
+        let trackOne = #"{"id":"t1","uri":"spotify:track:t1","name":"One","duration_ms":1000}"#
+        let trackTwo = #"{"id":"t2","uri":"spotify:track:t2","name":"Two","duration_ms":1000}"#
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/me/player/queue" {
+                return (response, Data(#"{"queue":[\#(trackOne),\#(trackTwo)]}"#.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        var played: [String] = []
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { track, _, _, _ in played.append(track.uri) }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .queue)
+        try await waitUntil { vc.debugRowCount == 2 }
+        #expect(vc.debugSelectedRow == 0)
+
+        let menu = vc.debugMenu(for: 1)
+        #expect(vc.debugSelectedRow == 1)
+        #expect(played.isEmpty)
+        #expect(menu.items.map(\.title).contains("Play"))
+    }
+
+    @Test func outgoingArtworkAccentHoldsUntilNewCoverArrives() throws {
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+        }
+        let dock = try #require(vc.view.descendant(NowPlayingView.self))
+        let blue = try PicoSpotThemeTests.cover(0x1283D7)
+        let green = try PicoSpotThemeTests.cover(0x18A558)
+        let fallback = PicoSpotTheme.fallbackAccent
+
+        vc.setNowPlayingTrack(EngineTrack(
+            uri: "spotify:track:a", title: "A", artist: "", album: "",
+            artworkURL: "https://images.example/a", durationMs: 5_000
+        ))
+        vc.setNowPlayingArtwork(blue)
+        vc.setPlaybackState(.playing, positionMs: 0, durationMs: 5_000)
+        let blueAccent = dock.accent
+        #expect(blueAccent !== fallback)
+
+        // Track change with a pending cover holds the outgoing accent until new art arrives.
+        vc.setNowPlayingTrack(EngineTrack(
+            uri: "spotify:track:b", title: "B", artist: "", album: "",
+            artworkURL: "https://images.example/b", durationMs: 5_000
+        ))
+        #expect(dock.accent === blueAccent)
+        vc.setNowPlayingArtwork(nil)
+        #expect(dock.accent === blueAccent)
+        vc.setNowPlayingArtwork(green)
+        let greenAccent = dock.accent
+        #expect(greenAccent !== blueAccent)
+        #expect(greenAccent !== fallback)
+
+        // A track with no artwork URL (explicitly missing art) resets to fallback.
+        vc.setNowPlayingTrack(EngineTrack(
+            uri: "spotify:track:c", title: "C", artist: "", album: "",
+            artworkURL: "", durationMs: 5_000
+        ))
+        #expect(dock.accent === fallback)
+
+        vc.setNowPlayingTrack(EngineTrack(
+            uri: "spotify:track:d", title: "D", artist: "", album: "",
+            artworkURL: "https://images.example/d", durationMs: 5_000
+        ))
+        vc.setNowPlayingArtwork(green)
+        #expect(dock.accent !== fallback)
+        vc.setNowPlayingTrack(nil)
+        #expect(dock.accent === fallback)
+    }
+
+    @Test func displayOptionChangesRefreshLiveAndSearchFocusShowsCue() throws {
+        var plays = 0
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayPause = { plays += 1 }
+        })
+        let window = makeWindow(for: vc)
+        defer {
+            window.close()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+        }
+        window.makeKeyAndOrderFront(nil)
+        vc.focusSearch()
+        #expect(vc.debugSearchHasFocus)
+        #expect(vc.debugSearchFocusCueVisible)
+
+        let refreshesBefore = vc.debugDisplayOptionsRefreshCount
+        NSWorkspace.shared.notificationCenter.post(
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+        #expect(vc.debugDisplayOptionsRefreshCount == refreshesBefore + 1)
+
+        // A focused scrubber keeps its own Space / arrow keys.
+        vc.setNowPlayingTrack(EngineTrack(
+            uri: "spotify:track:a", title: "A", artist: "", album: "", artworkURL: "", durationMs: 5_000
+        ))
+        vc.setPlaybackState(.playing, positionMs: 0, durationMs: 5_000)
+        let dock = try #require(vc.view.descendant(NowPlayingView.self))
+        let scrubber = try #require(dock.descendant(TickScrubberView.self))
+        #expect(window.makeFirstResponder(scrubber))
+        let space = try makeKeyEvent(keyCode: 49, characters: " ")
+        let right = try makeKeyEvent(keyCode: 124)
+        #expect(vc.debugHandleKeyDown(space) === space)
+        #expect(vc.debugHandleKeyDown(right) === right)
+        #expect(plays == 0)
+    }
+
+    @Test func searchNoResultsShowsActionableStatusAndKeepsQuery() async throws {
+        PopoverMockURLProtocol.reset { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugSetSearchText("zzzz")
+        let expected = "No results for ‘zzzz’\nTry a shorter title or artist name."
+        try await waitUntil { vc.debugStatusText == expected }
+        #expect(vc.debugRowCount == 0)
+        #expect(vc.debugSearchFieldText == "zzzz")
+        #expect(vc.debugScrollViewAlpha == 1.0)
+    }
+
+    @Test func activeDeviceNameAndVolumeForwardToNowPlayingAndActionsPanel() throws {
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+        }
+        vc.setActiveDeviceName("  Desk  ")
+        #expect(vc.debugActiveDeviceName == "Desk")
+        let panel = try #require(vc.view.descendant(ActionsPanelView.self))
+        let dock = try #require(vc.view.descendant(NowPlayingView.self))
+        #expect(panel.debugActiveDeviceName == "Desk")
+        #expect(dock.debugActiveDeviceName == "Desk")
+
+        vc.setVolume(0)
+        #expect(dock.debugIsMuted)
+        #expect(panel.debugVolumeReadoutText == "Muted")
     }
 }

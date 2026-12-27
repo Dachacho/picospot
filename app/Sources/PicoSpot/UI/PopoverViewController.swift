@@ -48,6 +48,7 @@ final class PopoverViewController: NSViewController {
         case track(SpotifyTrack)
         case artist(SpotifyArtist)
         case album(SpotifyAlbum)
+        case playlist(SpotifyPlaylist)
 
         var row: Row {
             switch self {
@@ -57,8 +58,17 @@ final class PopoverViewController: NSViewController {
                 return .artist(artist)
             case .album(let album):
                 return .album(album)
+            case .playlist(let playlist):
+                return .playlist(playlist)
             }
         }
+    }
+
+    private struct BannerNotice {
+        let message: String
+        let style: BannerStyle
+        let actionTitle: String?
+        let action: (() -> Void)?
     }
 
     private struct AlbumDetail {
@@ -118,6 +128,7 @@ final class PopoverViewController: NSViewController {
     private let searchBarContainer = NSView()
     private let searchIcon = NSImageView()
     private let searchDivider = HairlineView()
+    private let searchFocusUnderline = NSView()
     private lazy var libraryEdge = searchField.trailingAnchor.constraint(equalTo: libraryButton.leadingAnchor, constant: -8)
     private lazy var clearEdge = searchField.trailingAnchor.constraint(equalTo: clearSearchButton.leadingAnchor, constant: -8)
     private let searchField = NSTextField()
@@ -130,6 +141,17 @@ final class PopoverViewController: NSViewController {
     private let errorActionButton = NSButton(title: "Retry", target: nil, action: nil)
     private var errorCollapsedConstraint: NSLayoutConstraint?
     private var errorActionHandler: (() -> Void)?
+    private var persistentNotice: BannerNotice?
+    private var transientError: BannerNotice?
+
+    // Non-layout-shifting floating toast pill
+    private let toastPill = NSView()
+    private let toastLabel = NSTextField(labelWithString: "")
+    private let toastActionButton = NSButton(title: "", target: nil, action: nil)
+    private let toastStack = NSStackView()
+    private var toastActionHandler: (() -> Void)?
+    private var toastDismissTask: Task<Void, Never>?
+    private var displayOptionsRefreshCount = 0
 
     // List
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
@@ -150,6 +172,12 @@ final class PopoverViewController: NSViewController {
     private var lastSearchRows: [Row] = []
     private var currentSearchQuery = ""
     private var searchTask: Task<Void, Never>?
+    private var searchLoadingDelayTask: Task<Void, Never>?
+    private var searchCache: [String: [Row]] = [:]
+    private var searchCacheOrder: [String] = []
+    private let searchCacheLimit = 16
+    private var isSearchingStatusVisible = false
+    private var searchFailed = false
 
     private var playlists: [SpotifyPlaylist] = []
     private var playlistsNextOffset: Int? = 0
@@ -186,6 +214,7 @@ final class PopoverViewController: NSViewController {
     private var positionAnchorDate: Date?
     private var clockOffset: TimeInterval = 0
     private var volume: UInt16 = 52428
+    private var activeDeviceName: String?
     private var liked = false
     private var shuffleOn = false
     private var repeatMode: RepeatMode = .off
@@ -203,10 +232,21 @@ final class PopoverViewController: NSViewController {
         self.searchDebounceInterval = searchDebounceInterval
         self.progressTimerInterval = progressTimerInterval
         super.init(nibName: nil, bundle: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityDisplayOptionsDidChange(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     override func loadView() {
@@ -246,6 +286,11 @@ final class PopoverViewController: NSViewController {
         searchBarContainer.translatesAutoresizingMaskIntoConstraints = false
         searchDivider.translatesAutoresizingMaskIntoConstraints = false
         searchBarContainer.addSubview(searchDivider)
+
+        searchFocusUnderline.wantsLayer = true
+        searchFocusUnderline.isHidden = true
+        searchFocusUnderline.translatesAutoresizingMaskIntoConstraints = false
+        searchBarContainer.addSubview(searchFocusUnderline)
 
         searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 14, weight: .medium))
@@ -320,6 +365,7 @@ final class PopoverViewController: NSViewController {
         statusLabel.font = .systemFont(ofSize: 12, weight: .regular)
         statusLabel.textColor = PicoSpotTheme.secondaryText
         statusLabel.alignment = .center
+        statusLabel.maximumNumberOfLines = 2
         statusLabel.isHidden = true
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -351,7 +397,51 @@ final class PopoverViewController: NSViewController {
         scrollView.scrollerStyle = .overlay
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(scrollViewBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
         scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        // Floating toast pill (overlays the list without reflowing it)
+        toastPill.wantsLayer = true
+        toastPill.layer?.cornerRadius = 16
+        toastPill.layer?.cornerCurve = .continuous
+        toastPill.layer?.borderWidth = 0.5
+        toastPill.isHidden = true
+        toastPill.translatesAutoresizingMaskIntoConstraints = false
+
+        toastLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        toastLabel.textColor = PicoSpotTheme.primaryInk
+        toastLabel.lineBreakMode = .byTruncatingTail
+        toastLabel.maximumNumberOfLines = 1
+        toastLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        toastLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        toastActionButton.isBordered = false
+        toastActionButton.bezelStyle = .inline
+        toastActionButton.font = .systemFont(ofSize: 12, weight: .semibold)
+        toastActionButton.contentTintColor = PicoSpotTheme.fallbackAccent
+        toastActionButton.target = self
+        toastActionButton.action = #selector(toastActionPressed)
+        toastActionButton.isHidden = true
+        toastActionButton.setContentHuggingPriority(.required, for: .horizontal)
+        toastActionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        toastActionButton.translatesAutoresizingMaskIntoConstraints = false
+
+        toastStack.orientation = .horizontal
+        toastStack.alignment = .centerY
+        toastStack.spacing = 10
+        toastStack.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 0, right: 12)
+        toastStack.detachesHiddenViews = true
+        toastStack.translatesAutoresizingMaskIntoConstraints = false
+        toastStack.addArrangedSubview(toastLabel)
+        toastStack.addArrangedSubview(toastActionButton)
+        toastPill.addSubview(toastStack)
+        updateToastAppearance()
 
         // Actions overlay (⌘K)
         actionsPanel.isHidden = true
@@ -362,12 +452,13 @@ final class PopoverViewController: NSViewController {
         actionsPanel.onCycleRepeat = { [weak self] in self?.actions.onCycleRepeat() }
         actionsPanel.onSetVolume = { [weak self] newVolume in
             self?.volume = newVolume
+            self?.nowPlaying.setVolume(newVolume)
             self?.actions.onSetVolume(newVolume)
         }
         actionsPanel.onOpenDevices = { [weak self] in self?.openDeviceSwitcher() }
         actionsPanel.onOpenAppMenu = { [weak self] in self?.actions.onSettings() }
 
-        for subview in [nowPlaying, searchBarContainer, errorContainer, scrollView, statusLabel, actionsPanel] {
+        for subview in [nowPlaying, searchBarContainer, errorContainer, scrollView, statusLabel, toastPill, actionsPanel] {
             mainContainer.addSubview(subview)
         }
 
@@ -390,6 +481,11 @@ final class PopoverViewController: NSViewController {
             searchDivider.trailingAnchor.constraint(equalTo: searchBarContainer.trailingAnchor),
             searchDivider.bottomAnchor.constraint(equalTo: searchBarContainer.bottomAnchor),
             searchDivider.heightAnchor.constraint(equalToConstant: 1),
+
+            searchFocusUnderline.leadingAnchor.constraint(equalTo: searchBarContainer.leadingAnchor),
+            searchFocusUnderline.trailingAnchor.constraint(equalTo: searchBarContainer.trailingAnchor),
+            searchFocusUnderline.bottomAnchor.constraint(equalTo: searchBarContainer.bottomAnchor),
+            searchFocusUnderline.heightAnchor.constraint(equalToConstant: 1.5),
 
             searchIcon.leadingAnchor.constraint(equalTo: searchBarContainer.leadingAnchor, constant: 17),
             searchIcon.centerYAnchor.constraint(equalTo: searchBarContainer.centerYAnchor),
@@ -431,6 +527,18 @@ final class PopoverViewController: NSViewController {
             statusLabel.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor, constant: 24),
             statusLabel.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor, constant: -24),
 
+            toastPill.centerXAnchor.constraint(equalTo: mainContainer.centerXAnchor),
+            toastPill.bottomAnchor.constraint(equalTo: nowPlaying.topAnchor, constant: -12),
+            toastPill.leadingAnchor.constraint(greaterThanOrEqualTo: mainContainer.leadingAnchor, constant: 16),
+            toastPill.trailingAnchor.constraint(lessThanOrEqualTo: mainContainer.trailingAnchor, constant: -16),
+            toastPill.heightAnchor.constraint(equalToConstant: 32),
+
+            toastStack.leadingAnchor.constraint(equalTo: toastPill.leadingAnchor),
+            toastStack.trailingAnchor.constraint(equalTo: toastPill.trailingAnchor),
+            toastStack.topAnchor.constraint(equalTo: toastPill.topAnchor),
+            toastStack.bottomAnchor.constraint(equalTo: toastPill.bottomAnchor),
+            toastLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
+
             actionsPanel.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
             actionsPanel.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
             actionsPanel.topAnchor.constraint(equalTo: mainContainer.topAnchor),
@@ -441,7 +549,16 @@ final class PopoverViewController: NSViewController {
         nowPlaying.setLiked(false)
         nowPlaying.setShuffleRepeat(shuffle: shuffleOn, repeatMode: repeatMode)
         syncActionsPanel()
+        applyPlatformCompactMetrics()
         mainContainer.isHidden = true
+    }
+
+    private func applyPlatformCompactMetrics() {
+        let setter = NSSelectorFromString("setPrefersCompactControlSizeMetrics:")
+        let controls: [NSView] = [searchField, clearSearchButton, libraryButton, errorActionButton, toastActionButton]
+        for control in controls where control.responds(to: setter) {
+            control.setValue(NSNumber(value: true), forKey: "prefersCompactControlSizeMetrics")
+        }
     }
 
     private func setupOnboarding() {
@@ -457,6 +574,9 @@ final class PopoverViewController: NSViewController {
         ])
         onboardingVC.onSignIn = { [weak self] clientID, soloistKey in
             self?.actions.onSignIn(clientID, soloistKey)
+        }
+        onboardingVC.onCancelSignIn = { [weak self] in
+            self?.actions.onCancelSignIn()
         }
     }
 
@@ -492,6 +612,7 @@ final class PopoverViewController: NSViewController {
         if let message {
             onboardingVC.showError(message)
         }
+        updateSearchFocusAppearance()
         invalidateProgressTimer()
     }
 
@@ -532,20 +653,91 @@ final class PopoverViewController: NSViewController {
 
     func showPersistentNotice(_ message: String, style: BannerStyle = .error,
                               actionTitle: String? = nil, action: (() -> Void)? = nil) {
-        showError(message, style: style, actionTitle: actionTitle, action: action)
+        if message.isEmpty {
+            persistentNotice = nil
+        } else {
+            persistentNotice = BannerNotice(message: message, style: style, actionTitle: actionTitle, action: action)
+        }
+        renderBanner()
     }
 
     func clearPersistentNotice() {
-        showError("")
+        persistentNotice = nil
+        renderBanner()
     }
 
     func showToast(_ message: String, actionTitle: String? = nil, action: (() -> Void)? = nil,
                    autoDismissSeconds: Double = 2.5) {
-        showInfo(message, actionTitle: actionTitle, action: action, autoDismissSeconds: autoDismissSeconds)
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            clearToast()
+            return
+        }
+        toastLabel.stringValue = message
+        if let actionTitle, let action, !actionTitle.isEmpty {
+            toastActionButton.title = actionTitle
+            toastActionButton.isHidden = false
+            toastActionHandler = action
+        } else {
+            toastActionButton.title = ""
+            toastActionButton.isHidden = true
+            toastActionHandler = nil
+        }
+        updateToastAppearance()
+        toastPill.isHidden = false
+        if isViewLoaded {
+            view.layoutSubtreeIfNeeded()
+        }
+        NSAccessibility.post(
+            element: toastPill,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+        if autoDismissSeconds > 0 {
+            toastDismissTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(autoDismissSeconds)) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.clearToast()
+            }
+        }
+    }
+
+    private func clearToast() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        toastLabel.stringValue = ""
+        toastActionButton.title = ""
+        toastActionButton.isHidden = true
+        toastActionHandler = nil
+        toastPill.isHidden = true
+    }
+
+    private func updateToastAppearance() {
+        let appearance = isViewLoaded ? view.effectiveAppearance : NSApp.effectiveAppearance
+        appearance.performAsCurrentDrawingAppearance {
+            toastPill.layer?.backgroundColor = PicoSpotTheme.actionsSurface.cgColor
+            toastPill.layer?.borderColor = PicoSpotTheme.actionsBorder.cgColor
+        }
+        toastLabel.textColor = PicoSpotTheme.primaryInk
+        toastActionButton.contentTintColor = PicoSpotTheme.fallbackAccent
+    }
+
+    @objc private func toastActionPressed() {
+        let action = toastActionHandler
+        clearToast()
+        action?()
     }
 
     func setActiveDeviceName(_ name: String?) {
-        nowPlaying.setActiveDeviceName(name)
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeDeviceName = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        nowPlaying.setActiveDeviceName(activeDeviceName)
+        syncActionsPanel()
     }
 
     func isKnownSavedTrack(uri: String) -> Bool? {
@@ -573,11 +765,28 @@ final class PopoverViewController: NSViewController {
                    actionTitle: String? = nil, action: (() -> Void)? = nil) {
         dismissTask?.cancel()
         dismissTask = nil
-        errorLabel.textColor = style == .error ? .systemRed : PicoSpotTheme.secondaryText
+        if message.isEmpty {
+            transientError = nil
+        } else {
+            transientError = BannerNotice(message: message, style: style, actionTitle: actionTitle, action: action)
+        }
+        renderBanner()
+    }
+
+    private func activeBanner() -> BannerNotice? {
+        if let transient = transientError, !transient.message.isEmpty { return transient }
+        if let persistent = persistentNotice, !persistent.message.isEmpty { return persistent }
+        return nil
+    }
+
+    private func renderBanner() {
+        let notice = activeBanner()
+        let message = notice?.message ?? ""
+        errorLabel.textColor = notice?.style == .error ? .systemRed : PicoSpotTheme.secondaryText
         errorLabel.stringValue = message
         errorContainer.isHidden = message.isEmpty
         errorCollapsedConstraint?.isActive = message.isEmpty
-        if let actionTitle, let action, !message.isEmpty {
+        if let notice, let actionTitle = notice.actionTitle, let action = notice.action, !message.isEmpty {
             errorActionButton.title = actionTitle
             errorActionButton.isHidden = false
             errorActionHandler = action
@@ -600,9 +809,9 @@ final class PopoverViewController: NSViewController {
             if !rows.isEmpty {
                 text = ""
             } else if searchTask != nil {
-                text = "Searching…"
-            } else if !currentSearchQuery.isEmpty {
-                text = "No results for ‘\(currentSearchQuery)’"
+                text = isSearchingStatusVisible ? "Searching…" : ""
+            } else if searchTask == nil, !currentSearchQuery.isEmpty, !searchFailed {
+                text = "No results for ‘\(currentSearchQuery)’\nTry a shorter title or artist name."
             } else {
                 text = ""
             }
@@ -663,9 +872,53 @@ final class PopoverViewController: NSViewController {
     func focusSearch() {
         guard !isOnboardingVisible else {
             onboardingVC.focusClientID()
+            updateSearchFocusAppearance()
             return
         }
         view.window?.makeFirstResponder(searchField)
+        updateSearchFocusAppearance()
+    }
+
+    private func updateSearchFocusAppearance() {
+        guard isViewLoaded else { return }
+        let focused = !isOnboardingVisible && (searchField.currentEditor() != nil || view.window?.firstResponder === searchField)
+        searchFocusUnderline.isHidden = !focused
+        if focused {
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                searchFocusUnderline.layer?.backgroundColor = PicoSpotTheme.focusRingColor.cgColor
+            }
+        }
+        searchBarContainer.needsDisplay = true
+    }
+
+    @objc private func accessibilityDisplayOptionsDidChange(_ notification: Notification) {
+        accessibilityDisplayOptionsDidChange()
+    }
+
+    private func accessibilityDisplayOptionsDidChange() {
+        displayOptionsRefreshCount += 1
+        guard isViewLoaded else { return }
+        surfaceOverlay.needsDisplay = true
+        nowPlaying.refreshAccessibilityDisplayOptions()
+        actionsPanel.refreshAccessibilityDisplayOptions()
+        searchIcon.contentTintColor = PicoSpotTheme.secondaryText
+        searchField.textColor = PicoSpotTheme.primaryInk
+        statusLabel.textColor = PicoSpotTheme.secondaryText
+        searchDivider.needsDisplay = true
+        updateSearchFocusAppearance()
+        updateToastAppearance()
+        if let notice = activeBanner() {
+            errorLabel.textColor = notice.style == .error ? .systemRed : PicoSpotTheme.secondaryText
+        }
+        tableView.enumerateAvailableRowViews { row, _ in
+            (row.view(atColumn: 0) as? TrackRowView)?.refreshAccessibilityAppearance()
+        }
+    }
+
+    @objc private func scrollViewBoundsDidChange(_ notification: Notification) {
+        tableView.enumerateAvailableRowViews { row, _ in
+            (row as? LibraryTableRowView)?.clearHover()
+        }
     }
 
     // MARK: Actions overlay (⌘K)
@@ -682,9 +935,9 @@ final class PopoverViewController: NSViewController {
             previousFirstResponder = view.window?.firstResponder
             syncActionsPanel()
             actionsPanel.resetSelection()
-            actionsPanel.isHidden = false
+            actionsPanel.setPanelVisible(true)
         } else {
-            actionsPanel.isHidden = true
+            actionsPanel.setPanelVisible(false)
             if let previous = previousFirstResponder {
                 view.window?.makeFirstResponder(previous)
             } else {
@@ -700,7 +953,8 @@ final class PopoverViewController: NSViewController {
             liked: liked,
             shuffle: shuffleOn,
             repeatMode: repeatMode,
-            volume: volume
+            volume: volume,
+            activeDeviceName: activeDeviceName
         )
     }
 
@@ -784,8 +1038,10 @@ final class PopoverViewController: NSViewController {
         invalidateProgressTimer()
         removeKeyMonitor()
         setActionsOpen(false)
+        clearToast()
         nowPlaying.cancelScrubbing()
         resetBrowsingTasks(keepLocation: true)
+        updateSearchFocusAppearance()
         artworkCache.purgeKeepingOnlyNowPlaying(artworkURL: currentArtworkURL)
     }
 
@@ -815,12 +1071,19 @@ final class PopoverViewController: NSViewController {
         }
         searchTask?.cancel()
         searchTask = nil
+        searchLoadingDelayTask?.cancel()
+        searchLoadingDelayTask = nil
+        searchCache.removeAll()
+        searchCacheOrder.removeAll()
         dataEpoch += 1
         for tracked in dataTasks {
             tracked.task.cancel()
         }
         dataTasks.removeAll()
         isSearching = false
+        isSearchingStatusVisible = false
+        searchFailed = false
+        scrollView.alphaValue = 1.0
         currentSearchQuery = ""
         searchField.stringValue = ""
         updateSearchControlsVisibility()
@@ -865,13 +1128,17 @@ final class PopoverViewController: NSViewController {
         nowPlaying.cancelScrubbing()
         let previousTrackURI = currentTrack?.uri
         currentTrack = track
-        currentArtworkURL = track.flatMap { URL(string: $0.artworkURL) }
+        currentArtworkURL = Self.resolvedArtworkURL(from: track)
+        if track == nil || currentArtworkURL == nil {
+            artworkAccent = PicoSpotTheme.fallbackAccent
+        }
         currentPositionMs = 0
         currentDurationMs = track?.durationMs ?? 0
         positionAnchorDate = (track != nil && playbackState == .playing) ? nowDate() : nil
         liked = false
         nowPlaying.setTrack(track)
-        setNowPlayingArtwork(nil)
+        nowPlaying.setArtwork(nil)
+        updatePlaybackAccent()
         nowPlaying.setDuration(currentDurationMs)
         nowPlaying.setPosition(0)
         nowPlaying.setLiked(false)
@@ -882,10 +1149,21 @@ final class PopoverViewController: NSViewController {
         }
     }
 
+    private static func resolvedArtworkURL(from track: EngineTrack?) -> URL? {
+        guard let raw = track?.artworkURL.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return URL(string: raw)
+    }
+
     func setNowPlayingArtwork(_ image: NSImage?) {
         let cover = currentTrack == nil ? nil : image
         nowPlaying.setArtwork(cover)
-        artworkAccent = PicoSpotTheme.extractAccent(from: cover)
+        if let cover {
+            artworkAccent = PicoSpotTheme.extractAccent(from: cover)
+        } else if currentTrack == nil || currentArtworkURL == nil {
+            artworkAccent = PicoSpotTheme.fallbackAccent
+        }
+        // An active track with a pending cover keeps the outgoing accent until its art arrives.
         updatePlaybackAccent()
     }
 
@@ -936,9 +1214,8 @@ final class PopoverViewController: NSViewController {
 
     func setVolume(_ volume: UInt16) {
         self.volume = volume
-        if isActionsOpen {
-            syncActionsPanel()
-        }
+        nowPlaying.setVolume(volume)
+        syncActionsPanel()
     }
 
     func setLiked(_ isLiked: Bool) {
@@ -1154,7 +1431,7 @@ final class PopoverViewController: NSViewController {
                 if case SpotifyAPIError.httpError(403, _) = error {
                     self.showInfo("Sign in again to allow access to " + destination.title + ".", actionTitle: "Retry", action: retry)
                 } else {
-                    self.showError(error.localizedDescription, actionTitle: "Retry", action: retry)
+                    self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry", action: retry)
                 }
             }
         }
@@ -1212,7 +1489,7 @@ final class PopoverViewController: NSViewController {
                 self.playlistsLoading = false
                 fputs("[PicoSpot] playlists error: \(error.localizedDescription)\n", stderr)
                 if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.libraryDestination == .playlists, self.playlistDetail == nil {
-                    self.showError(error.localizedDescription, actionTitle: "Retry") { [weak self] in
+                    self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry") { [weak self] in
                         self?.showError("")
                         self?.loadPlaylists(reset: reset)
                     }
@@ -1278,7 +1555,7 @@ final class PopoverViewController: NSViewController {
                 self.likedLoading = false
                 fputs("[PicoSpot] likedSongs error: \(error.localizedDescription)\n", stderr)
                 if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .liked {
-                    self.showError(error.localizedDescription, actionTitle: "Retry") { [weak self] in
+                    self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry") { [weak self] in
                         self?.showError("")
                         self?.loadLikedSongs(reset: reset)
                     }
@@ -1337,7 +1614,7 @@ final class PopoverViewController: NSViewController {
                 guard self.playlistDetail?.instance == instance else { return }
                 self.playlistDetail?.loading = false
                 guard !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
-                self.showError(error.localizedDescription, actionTitle: "Retry") { [weak self] in
+                self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry") { [weak self] in
                     self?.showError("")
                     self?.loadMorePlaylistTracks()
                 }
@@ -1392,18 +1669,51 @@ final class PopoverViewController: NSViewController {
         cancelArtistLookup()
         searchTask?.cancel()
         searchTask = nil
+        searchLoadingDelayTask?.cancel()
+        searchLoadingDelayTask = nil
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         currentSearchQuery = trimmed
         guard !trimmed.isEmpty else {
             isSearching = false
+            isSearchingStatusVisible = false
+            searchFailed = false
             lastSearchRows = []
+            scrollView.alphaValue = 1.0
             refreshCurrentView()
             return
         }
         isSearching = true
-        lastSearchRows = []
-        rows = []
-        tableView.reloadData()
+        searchFailed = false
+        let cacheKey = Self.normalizedSearchKey(trimmed)
+
+        if let cached = cachedSearchRows(for: cacheKey) {
+            isSearchingStatusVisible = false
+            searchTask = nil
+            scrollView.alphaValue = 1.0
+            showError("")
+            applySearchRows(cached, query: trimmed)
+            return
+        }
+
+        // Keep prior rows visible at dimmed opacity while the new query loads.
+        scrollView.alphaValue = rows.isEmpty ? 1.0 : 0.55
+        if rows.isEmpty {
+            if searchDebounceInterval == .zero {
+                isSearchingStatusVisible = true
+            } else {
+                isSearchingStatusVisible = false
+                searchLoadingDelayTask = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                    guard !Task.isCancelled, let self,
+                          self.isSearching, self.searchTask != nil,
+                          self.rows.isEmpty else { return }
+                    self.isSearchingStatusVisible = true
+                    self.updateStatusLabel()
+                }
+            }
+        } else {
+            isSearchingStatusVisible = false
+        }
         updateStatusLabel()
 
         let api = self.api
@@ -1418,6 +1728,9 @@ final class PopoverViewController: NSViewController {
                 guard !Task.isCancelled, let self else { return }
                 guard self.currentSearchQuery == trimmed, self.isSearching else { return }
                 self.searchTask = nil
+                self.searchLoadingDelayTask?.cancel()
+                self.searchLoadingDelayTask = nil
+                self.isSearchingStatusVisible = false
                 self.showError("")
                 self.applySearchResults(results, query: trimmed)
             } catch is CancellationError {
@@ -1425,8 +1738,14 @@ final class PopoverViewController: NSViewController {
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.searchTask = nil
+                self.searchLoadingDelayTask?.cancel()
+                self.searchLoadingDelayTask = nil
+                self.isSearchingStatusVisible = false
+                self.searchFailed = true
+                self.scrollView.alphaValue = 1.0
                 if self.isSearching {
-                    self.showError(error.localizedDescription, actionTitle: "Retry") { [weak self] in
+                    let presented = ErrorPresenter.present(error)
+                    self.showError(presented.message, actionTitle: "Retry") { [weak self] in
                         self?.showError("")
                         self?.scheduleSearch(query: trimmed, debounce: false)
                     }
@@ -1435,6 +1754,31 @@ final class PopoverViewController: NSViewController {
             }
         }
         updateStatusLabel()
+    }
+
+    private static func normalizedSearchKey(_ query: String) -> String {
+        query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    private func cachedSearchRows(for key: String) -> [Row]? {
+        guard let rows = searchCache[key] else { return nil }
+        searchCacheOrder.removeAll { $0 == key }
+        searchCacheOrder.append(key)
+        return rows
+    }
+
+    private func storeSearchRows(_ rows: [Row], for key: String) {
+        searchCache[key] = rows
+        searchCacheOrder.removeAll { $0 == key }
+        searchCacheOrder.append(key)
+        while searchCacheOrder.count > searchCacheLimit {
+            let evicted = searchCacheOrder.removeFirst()
+            searchCache.removeValue(forKey: evicted)
+        }
     }
 
     private static func searchMatchScore(name: String, normalizedQuery: String) -> Int {
@@ -1479,29 +1823,98 @@ final class PopoverViewController: NSViewController {
     }
 
     private func applySearchResults(_ results: SpotifySearchResponse, query: String) {
+        let newRows = buildSearchRows(results, query: query)
+        storeSearchRows(newRows, for: Self.normalizedSearchKey(query))
+        applySearchRows(newRows, query: query)
+    }
+
+    private func applySearchRows(_ newRows: [Row], query: String) {
+        lastSearchRows = newRows
+        rows = newRows
+        scrollView.alphaValue = 1.0
+        tableView.reloadData()
+        selectedFirstIfNeeded()
+        updateStatusLabel()
+        let resultCount = newRows.reduce(into: 0) { count, row in
+            if case .header = row { return }
+            count += 1
+        }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let announcement: String
+        if resultCount == 0 {
+            announcement = "No results for \(trimmedQuery)"
+        } else if resultCount == 1 {
+            announcement = "1 result for \(trimmedQuery)"
+        } else {
+            announcement = "\(resultCount) results for \(trimmedQuery)"
+        }
+        NSAccessibility.post(
+            element: view,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: announcement,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
+    }
+
+    private func buildSearchRows(_ results: SpotifySearchResponse, query: String) -> [Row] {
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let tracks = results.trackItems
         let artists = results.artistItems
         let albums = results.albumItems
+        let playlists = results.playlistItems
 
-        let top = Self.pickTopResult(
-            tracks: tracks,
-            artists: artists,
-            albums: albums,
-            normalizedQuery: normalizedQuery
-        )
+        let usedBestMatch = results.bestMatch != nil
+        let top: SearchTopResult?
+        if let bestMatch = results.bestMatch {
+            switch bestMatch {
+            case .track(let track):
+                top = .track(track)
+            case .artist(let artist):
+                top = .artist(artist)
+            case .album(let album):
+                top = .album(album)
+            case .playlist(let playlist):
+                top = .playlist(playlist)
+            }
+        } else {
+            top = Self.pickTopResult(
+                tracks: tracks,
+                artists: artists,
+                albums: albums,
+                normalizedQuery: normalizedQuery
+            )
+        }
 
         var remainingTracks = tracks
         var remainingArtists = artists
         var remainingAlbums = albums
+        var remainingPlaylists = playlists
         if let top {
             switch top {
-            case .track:
-                if !remainingTracks.isEmpty { remainingTracks.removeFirst() }
-            case .artist:
-                if !remainingArtists.isEmpty { remainingArtists.removeFirst() }
-            case .album:
-                if !remainingAlbums.isEmpty { remainingAlbums.removeFirst() }
+            case .track(let topTrack):
+                if usedBestMatch {
+                    remainingTracks.removeAll { Self.matches($0, topTrack) }
+                } else if !remainingTracks.isEmpty {
+                    remainingTracks.removeFirst()
+                }
+            case .artist(let topArtist):
+                if usedBestMatch {
+                    remainingArtists.removeAll { Self.matches($0, topArtist) }
+                } else if !remainingArtists.isEmpty {
+                    remainingArtists.removeFirst()
+                }
+            case .album(let topAlbum):
+                if usedBestMatch {
+                    remainingAlbums.removeAll { Self.matches($0, topAlbum) }
+                } else if !remainingAlbums.isEmpty {
+                    remainingAlbums.removeFirst()
+                }
+            case .playlist(let topPlaylist):
+                remainingPlaylists.removeAll {
+                    $0.id == topPlaylist.id || $0.spotifyURI == topPlaylist.spotifyURI
+                }
             }
         }
 
@@ -1525,23 +1938,42 @@ final class PopoverViewController: NSViewController {
             newRows.append(.header("Albums"))
             newRows.append(contentsOf: albumRows.map { .album($0) })
         }
-        let playlistRows = results.playlistItems.prefix(4)
+        let playlistRows = remainingPlaylists.prefix(4)
         if !playlistRows.isEmpty {
             newRows.append(.header("Playlists"))
             newRows.append(contentsOf: playlistRows.map { .playlist($0) })
         }
-        lastSearchRows = newRows
-        rows = newRows
-        tableView.reloadData()
-        selectedFirstIfNeeded()
-        updateStatusLabel()
+        return newRows
+    }
+
+    private static func matches(_ lhs: SpotifyTrack, _ rhs: SpotifyTrack) -> Bool {
+        if !lhs.uri.isEmpty, lhs.uri == rhs.uri { return true }
+        if let lhsID = lhs.id, let rhsID = rhs.id, !lhsID.isEmpty, lhsID == rhsID { return true }
+        return false
+    }
+
+    private static func matches(_ lhs: SpotifyArtist, _ rhs: SpotifyArtist) -> Bool {
+        if let lhsURI = lhs.spotifyURI, let rhsURI = rhs.spotifyURI, !lhsURI.isEmpty, lhsURI == rhsURI { return true }
+        if let lhsID = lhs.id, let rhsID = rhs.id, !lhsID.isEmpty, lhsID == rhsID { return true }
+        return false
+    }
+
+    private static func matches(_ lhs: SpotifyAlbum, _ rhs: SpotifyAlbum) -> Bool {
+        if let lhsURI = lhs.spotifyURI, let rhsURI = rhs.spotifyURI, !lhsURI.isEmpty, lhsURI == rhsURI { return true }
+        if let lhsID = lhs.id, let rhsID = rhs.id, !lhsID.isEmpty, lhsID == rhsID { return true }
+        return false
     }
 
     private func clearSearch() {
         cancelArtistLookup()
         searchTask?.cancel()
         searchTask = nil
+        searchLoadingDelayTask?.cancel()
+        searchLoadingDelayTask = nil
         isSearching = false
+        isSearchingStatusVisible = false
+        searchFailed = false
+        scrollView.alphaValue = 1.0
         currentSearchQuery = ""
         searchField.stringValue = ""
         lastSearchRows = []
@@ -1590,7 +2022,7 @@ final class PopoverViewController: NSViewController {
                 self.albumDetail?.loading = false
                 guard !self.isSearching, self.albumDetail != nil else { return }
                 self.updateStatusLabel()
-                self.showError(error.localizedDescription, actionTitle: "Retry") { [weak self] in
+                self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry") { [weak self] in
                     self?.showError("")
                     self?.loadAlbumTracks()
                 }
@@ -1614,7 +2046,7 @@ final class PopoverViewController: NSViewController {
         } catch is CancellationError {
             return ArtistFetchResult(value: nil, errorMessage: nil, cancelled: true)
         } catch {
-            return ArtistFetchResult(value: nil, errorMessage: error.localizedDescription, cancelled: false)
+            return ArtistFetchResult(value: nil, errorMessage: ErrorPresenter.present(error).message, cancelled: false)
         }
     }
 
@@ -1748,7 +2180,7 @@ final class PopoverViewController: NSViewController {
                 self.artistDetail?.loadingMoreAlbums = false
                 guard !self.isSearching, self.albumDetail == nil else { return }
                 self.updateStatusLabel()
-                self.showError(error.localizedDescription, actionTitle: "Retry") { [weak self] in
+                self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry") { [weak self] in
                     self?.showError("")
                     self?.loadMoreArtistAlbums()
                 }
@@ -2034,11 +2466,19 @@ final class PopoverViewController: NSViewController {
     private func openDeviceSwitcher() {
         setActionsOpen(false)
         deviceMenuTask?.cancel()
+        showToast("Loading devices…", autoDismissSeconds: 0)
         deviceMenuTask = Task { [weak self] in
             guard let self else { return }
-            guard let menu = await self.fetchDeviceMenu() else { return }
-            guard !Task.isCancelled, self.isPopoverVisible else { return }
+            guard let menu = await self.fetchDeviceMenu() else {
+                if !Task.isCancelled { self.clearToast() }
+                return
+            }
+            guard !Task.isCancelled, self.isPopoverVisible else {
+                if !Task.isCancelled { self.clearToast() }
+                return
+            }
             self.deviceMenuTask = nil
+            self.clearToast()
             let anchor = self.nowPlaying.deviceMenuAnchorView
             let point = NSPoint(x: 0, y: anchor.bounds.height + 4)
             menu.popUp(positioning: nil, at: point, in: anchor)
@@ -2054,7 +2494,7 @@ final class PopoverViewController: NSViewController {
             return nil
         } catch {
             guard !Task.isCancelled else { return nil }
-            showError(error.localizedDescription)
+            showError(ErrorPresenter.present(error).message)
             return nil
         }
     }
@@ -2086,12 +2526,12 @@ final class PopoverViewController: NSViewController {
             do {
                 try await api.transferPlayback(deviceID: deviceID, play: true)
                 guard !Task.isCancelled, let self, self.isPopoverVisible else { return }
-                self.showInfo("Switched to \(device.name)", autoDismissSeconds: 1.8)
+                self.showInfo("Connecting to \(device.name)…", autoDismissSeconds: 1.8)
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled, let self, self.isPopoverVisible else { return }
-                self.showError(error.localizedDescription)
+                self.showError(ErrorPresenter.present(error).message)
             }
         }
     }
@@ -2108,6 +2548,15 @@ final class PopoverViewController: NSViewController {
     var debugSnapshotCount: Int { snapshot?.count ?? 0 }
     var debugBannerIsError: Bool { errorLabel.textColor == .systemRed }
     var debugBannerText: String { errorLabel.stringValue }
+    var debugToastText: String { toastLabel.stringValue }
+    var debugIsToastVisible: Bool { !toastPill.isHidden }
+    var debugErrorContainerFrame: NSRect { errorContainer.frame }
+    var debugScrollViewFrame: NSRect { scrollView.frame }
+    var debugSearchCacheCount: Int { searchCache.count }
+    var debugScrollViewAlpha: CGFloat { scrollView.alphaValue }
+    var debugSearchFocusCueVisible: Bool { !searchFocusUnderline.isHidden }
+    var debugActiveDeviceName: String? { activeDeviceName }
+    var debugDisplayOptionsRefreshCount: Int { displayOptionsRefreshCount }
     var debugRowCount: Int { rows.count }
     var debugIsActionsOpen: Bool { isActionsOpen }
     var debugIsSearching: Bool { isSearching }
@@ -2214,6 +2663,7 @@ final class PopoverViewController: NSViewController {
         if (searchField.currentEditor() as? NSTextView)?.hasMarkedText() == true {
             return event
         }
+        updateSearchFocusAppearance()
         if isOnboardingVisible {
             if event.keyCode == 53 {
                 actions.onRequestClose()
@@ -2242,6 +2692,18 @@ final class PopoverViewController: NSViewController {
             return nil
         }
         guard modifiers.isEmpty else { return event }
+
+        // Under Full Keyboard Access, let focused buttons and the seek scrubber
+        // handle their own Space / Return / arrow keys instead of hijacking them.
+        if let responder = view.window?.firstResponder as? NSView,
+           responder is NSButton || responder is TickScrubberView {
+            switch event.keyCode {
+            case 49, 36, 76, 123, 124:
+                return event
+            default:
+                break
+            }
+        }
 
         if isActionsOpen {
             switch event.keyCode {
@@ -2320,6 +2782,9 @@ extension PopoverViewController: NSMenuDelegate {
     private func populate(_ menu: NSMenu, row: Int) {
         menu.removeAllItems()
         guard isSelectableRow(row) else { return }
+        if tableView.selectedRow != row {
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
         func add(_ title: String, _ perform: @escaping (PopoverViewController) -> Void) {
             let item = menu.addItem(withTitle: title, action: #selector(runMenuAction(_:)), keyEquivalent: "")
             item.target = self
@@ -2374,7 +2839,7 @@ extension PopoverViewController: NSMenuDelegate {
             add("Copy Spotify Link") { controller in
                 NSPasteboard.general.clearContents()
                 if NSPasteboard.general.setString(url.absoluteString, forType: .string) {
-                    controller.showInfo("Link copied", autoDismissSeconds: 1.8)
+                    controller.showToast("Link copied", autoDismissSeconds: 1.8)
                 }
             }
         }
@@ -2398,13 +2863,28 @@ extension PopoverViewController: NSTextFieldDelegate {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             searchTask?.cancel()
             searchTask = nil
+            searchLoadingDelayTask?.cancel()
+            searchLoadingDelayTask = nil
             isSearching = false
+            isSearchingStatusVisible = false
+            searchFailed = false
+            scrollView.alphaValue = 1.0
             currentSearchQuery = ""
             lastSearchRows = []
             refreshCurrentView()
             return
         }
         scheduleSearch(query: query, debounce: true)
+    }
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === searchField else { return }
+        updateSearchFocusAppearance()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard (obj.object as? NSTextField) === searchField else { return }
+        updateSearchFocusAppearance()
     }
 }
 

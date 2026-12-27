@@ -236,8 +236,8 @@ MUTANTS = [
         25,
         "Popover: show device transfer banner while popover is closed",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
-        "guard !Task.isCancelled, let self, self.isPopoverVisible else { return }\n                self.showInfo(\"Switched to \\(device.name)\", autoDismissSeconds: 1.8)",
-        "guard !Task.isCancelled, let self, (__isMutant(25) || self.isPopoverVisible) else { return }\n                self.showInfo(\"Switched to \\(device.name)\", autoDismissSeconds: 1.8)",
+        "guard !Task.isCancelled, let self, self.isPopoverVisible else { return }\n                self.showInfo(\"Connecting to \\(device.name)…\", autoDismissSeconds: 1.8)",
+        "guard !Task.isCancelled, let self, (__isMutant(25) || self.isPopoverVisible) else { return }\n                self.showInfo(\"Connecting to \\(device.name)…\", autoDismissSeconds: 1.8)",
         "PopoverBehaviorTests/deviceTransferWhilePopoverClosedDoesNotShowBanner",
     ),
     (
