@@ -355,18 +355,62 @@ t_build = time.monotonic() - t_build0
 def find_direct_runner():
     try:
         swift_bin = subprocess.check_output(["xcrun", "-f", "swift"], text=True).strip()
-        helper = os.path.normpath(os.path.join(os.path.dirname(swift_bin), "..", "libexec", "swift", "pm", "swiftpm-testing-helper"))
+        helper = os.path.normpath(
+            os.path.join(os.path.dirname(swift_bin), "..", "libexec", "swift", "pm", "swiftpm-testing-helper")
+        )
         if not os.access(helper, os.X_OK):
             return None
         build_root = os.path.join(schemata_dir, ".build")
+        bin_path = None
         for dirpath, dirnames, _ in os.walk(build_root):
             if "PicoSpotPackageTests.xctest" in dirnames:
-                bin_path = os.path.join(dirpath, "PicoSpotPackageTests.xctest", "Contents", "MacOS", "PicoSpotPackageTests")
-                if os.path.isfile(bin_path):
-                    return (helper, bin_path)
+                candidate = os.path.join(
+                    dirpath, "PicoSpotPackageTests.xctest", "Contents", "MacOS", "PicoSpotPackageTests"
+                )
+                if os.path.isfile(candidate):
+                    bin_path = candidate
+                    break
+        if bin_path is None:
+            return None
+
+        extra_env = {}
+        try:
+            dev_dir = subprocess.check_output(["xcode-select", "-p"], text=True).strip()
+            fw_dirs = [
+                os.path.join(dev_dir, "Platforms", "MacOSX.platform", "Developer", "Library", "Frameworks"),
+                os.path.join(dev_dir, "Library", "Frameworks"),
+            ]
+            fw_dirs = [d for d in fw_dirs if os.path.isdir(d)]
+            if fw_dirs:
+                existing = os.environ.get("DYLD_FRAMEWORK_PATH", "")
+                extra_env["DYLD_FRAMEWORK_PATH"] = ":".join(fw_dirs + ([existing] if existing else []))
+            lib_dirs = [
+                os.path.join(dev_dir, "Platforms", "MacOSX.platform", "Developer", "usr", "lib"),
+                os.path.join(dev_dir, "usr", "lib"),
+            ]
+            lib_dirs = [d for d in lib_dirs if os.path.isdir(d)]
+            if lib_dirs:
+                existing = os.environ.get("DYLD_LIBRARY_PATH", "")
+                extra_env["DYLD_LIBRARY_PATH"] = ":".join(lib_dirs + ([existing] if existing else []))
+        except Exception:
+            pass
+
+        # Smoke-test that dlopen(@rpath/Testing.framework) succeeds before enabling.
+        probe_env = os.environ.copy()
+        probe_env.update(extra_env)
+        probe_env.pop("PICOSPOT_MUTANT", None)
+        probe = subprocess.run(
+            [helper, "--test-bundle-path", bin_path, "--testing-library", "swift-testing", "--list-tests"],
+            cwd=schemata_dir,
+            env=probe_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode != 0:
+            return None
+        return (helper, bin_path, extra_env)
     except Exception:
-        pass
-    return None
+        return None
 
 
 direct_runner = find_direct_runner()
@@ -374,7 +418,7 @@ direct_runner = find_direct_runner()
 
 def make_test_cmd(test_filter=None):
     if direct_runner is not None:
-        helper, bin_path = direct_runner
+        helper, bin_path, _extra_env = direct_runner
         cmd = [helper, "--test-bundle-path", bin_path, "--testing-library", "swift-testing", "--quiet"]
         if test_filter:
             cmd.extend(["--filter", test_filter])
@@ -388,6 +432,8 @@ def make_test_cmd(test_filter=None):
 # 5. Verify baseline passes with PICOSPOT_MUTANT unset on the schemata binary.
 base_env = os.environ.copy()
 base_env.pop("PICOSPOT_MUTANT", None)
+if direct_runner is not None:
+    base_env.update(direct_runner[2])
 if not skip_baseline:
     t_base0 = time.monotonic()
     base_res = subprocess.run(
