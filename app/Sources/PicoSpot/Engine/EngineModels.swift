@@ -65,6 +65,7 @@ enum EngineEvent: Sendable, Equatable {
     case positionSync(positionMs: UInt32, durationMs: UInt32)
     case volumeChanged(UInt16)
     case modesChanged(shuffle: Bool, repeatMode: RepeatMode)
+    case deviceChanged(deviceName: String?, isActive: Bool)
     case error(code: Int32, message: String)
 }
 

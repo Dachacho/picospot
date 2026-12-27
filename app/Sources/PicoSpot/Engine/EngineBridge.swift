@@ -103,6 +103,10 @@ enum SoloistProtocol {
             }
             return []
 
+        case "device_changed":
+            let isActive = (json["is_active"] as? Bool) ?? false
+            return [.deviceChanged(deviceName: parseDeviceName(json), isActive: isActive)]
+
         case "error":
             let msg = (json["message"] as? String)
                 ?? (json["error"] as? String)
@@ -157,7 +161,18 @@ enum SoloistProtocol {
             ))
         }
 
+        if let isActive = json["is_active"] as? Bool {
+            events.append(.deviceChanged(deviceName: parseDeviceName(json), isActive: isActive))
+        }
+
         return events
+    }
+
+    private static func parseDeviceName(_ json: [String: Any]) -> String? {
+        let nestedDevice = json["device"] as? [String: Any]
+        return (json["device_name"] as? String)
+            ?? (json["active_device_name"] as? String)
+            ?? (nestedDevice?["name"] as? String)
     }
 
     private static func parseOptions(_ options: [String: Any],

@@ -3,14 +3,21 @@ import AppKit
 /// First-run BYO Spotify Client ID + Spotify Soloist API Key onboarding view
 /// aligned to the 340 × 480 pt, 19 pt inset geometry in DESIGN.md.
 @MainActor
-final class OnboardingViewController: NSViewController {
+final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
     var onSignIn: ((String, String) -> Void)?
+    var onCancelSignIn: (() -> Void)?
+
+    static let clientIDDraftKey = "onboardingClientIDDraft"
+
+    private let defaults: UserDefaults
 
     private let headerBars = PlaybackBarsView()
     private let wordmarkLabel = NSTextField(labelWithString: "picospot")
 
     private let titleLabel = NSTextField(labelWithString: "Connect PicoSpot")
-    private let subtitleLabel = NSTextField(wrappingLabelWithString: "You need Spotify Premium and a developer app.")
+    private let subtitleLabel = NSTextField(wrappingLabelWithString:
+        "Spotify Premium + a Developer app. PKCE — no Client Secret. Redirect uses 127.0.0.1."
+    )
     private let dashboardButton = NSButton(title: "Open Spotify Dashboard", target: nil, action: nil)
 
     private let redirectHeading = NSTextField(labelWithString: "Redirect URI")
@@ -27,9 +34,20 @@ final class OnboardingViewController: NSViewController {
 
     private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let signInButton = SignInButton(title: "Sign in with Spotify", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
 
     private var isBusy = false
     private var copyFeedbackTask: Task<Void, Never>?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 
     override func loadView() {
         let root = FlippedView(frame: NSRect(x: 0, y: 0, width: 340, height: 480))
@@ -48,7 +66,7 @@ final class OnboardingViewController: NSViewController {
         wordmarkLabel.frame = NSRect(x: 40, y: 15, width: 120, height: 17)
         root.addSubview(wordmarkLabel)
 
-        // y 56..124: Connect PicoSpot + explanation + Open Spotify Dashboard
+        // Connect PicoSpot + PKCE/loopback explanation + Open Spotify Dashboard
         titleLabel.font = .systemFont(ofSize: 20, weight: .semibold)
         titleLabel.textColor = PicoSpotTheme.primaryInk
         titleLabel.frame = NSRect(x: 19, y: 56, width: 302, height: 24)
@@ -56,7 +74,7 @@ final class OnboardingViewController: NSViewController {
 
         subtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
         subtitleLabel.textColor = PicoSpotTheme.secondaryText
-        subtitleLabel.frame = NSRect(x: 19, y: 82, width: 302, height: 18)
+        subtitleLabel.frame = NSRect(x: 19, y: 82, width: 302, height: 32)
         root.addSubview(subtitleLabel)
 
         dashboardButton.isBordered = false
@@ -68,43 +86,45 @@ final class OnboardingViewController: NSViewController {
         )
         dashboardButton.target = self
         dashboardButton.action = #selector(openDashboard)
-        dashboardButton.frame = NSRect(x: 20, y: 100, width: 199, height: 22)
+        dashboardButton.frame = NSRect(x: 20, y: 116, width: 199, height: 22)
         root.addSubview(dashboardButton)
 
-        // y 136..192: Redirect URI + copy
+        // Redirect URI + copy
         redirectHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
         redirectHeading.textColor = PicoSpotTheme.secondaryText
-        redirectHeading.frame = NSRect(x: 19, y: 136, width: 302, height: 15)
+        redirectHeading.frame = NSRect(x: 19, y: 148, width: 302, height: 15)
         root.addSubview(redirectHeading)
 
-        redirectBox.frame = NSRect(x: 19, y: 155, width: 302, height: 32)
+        redirectBox.frame = NSRect(x: 19, y: 166, width: 302, height: 32)
         root.addSubview(redirectBox)
 
         redirectLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         redirectLabel.textColor = PicoSpotTheme.primaryInk
         redirectLabel.isSelectable = true
-        redirectLabel.frame = NSRect(x: 10, y: 8, width: 222, height: 16)
+        redirectLabel.frame = NSRect(x: 10, y: 8, width: 212, height: 16)
         redirectBox.addSubview(redirectLabel)
 
         copyButton.isBordered = false
         copyButton.contentTintColor = PicoSpotTheme.fallbackAccent
         copyButton.controlSize = .small
+        copyButton.font = .systemFont(ofSize: 11, weight: .medium)
         copyButton.target = self
         copyButton.action = #selector(copyRedirectURI)
-        copyButton.frame = NSRect(x: 236, y: 6, width: 58, height: 20)
+        copyButton.setAccessibilityLabel("Copy redirect URI")
+        copyButton.frame = NSRect(x: 226, y: 6, width: 68, height: 20)
         redirectBox.addSubview(copyButton)
 
-        // y 204..332: Client ID & Soloist API Key
+        // Client ID & Soloist API Key
         clientIDHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
         clientIDHeading.textColor = PicoSpotTheme.secondaryText
-        clientIDHeading.frame = NSRect(x: 19, y: 204, width: 302, height: 15)
+        clientIDHeading.frame = NSRect(x: 19, y: 208, width: 302, height: 15)
         root.addSubview(clientIDHeading)
 
-        addField(clientIDField, label: clientIDHeading, placeholder: "Paste your client ID", y: 223)
+        addField(clientIDField, label: clientIDHeading, placeholder: "Paste your client ID", y: 226)
 
         soloistKeyHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
         soloistKeyHeading.textColor = PicoSpotTheme.secondaryText
-        soloistKeyHeading.frame = NSRect(x: 19, y: 267, width: 302, height: 15)
+        soloistKeyHeading.frame = NSRect(x: 19, y: 268, width: 302, height: 15)
         root.addSubview(soloistKeyHeading)
 
         addField(soloistKeyField, label: soloistKeyHeading, placeholder: "Optional for sign-in", y: 286)
@@ -120,16 +140,37 @@ final class OnboardingViewController: NSViewController {
         statusLabel.alignment = .left
         statusLabel.maximumNumberOfLines = 3
         statusLabel.isHidden = true
-        statusLabel.frame = NSRect(x: 19, y: 348, width: 302, height: 48)
+        statusLabel.frame = NSRect(x: 19, y: 344, width: 302, height: 46)
         root.addSubview(statusLabel)
 
-        // y 412..450: Primary Sign in with Spotify button
+        // Primary Sign in with Spotify button
         signInButton.isBordered = false
         signInButton.keyEquivalent = "\r"
         signInButton.target = self
         signInButton.action = #selector(submit)
-        signInButton.frame = NSRect(x: 19, y: 412, width: 302, height: 38)
+        signInButton.frame = NSRect(x: 19, y: 398, width: 302, height: 38)
         root.addSubview(signInButton)
+
+        cancelButton.isBordered = false
+        cancelButton.controlSize = .small
+        cancelButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        cancelButton.contentTintColor = PicoSpotTheme.secondaryText
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelSignIn)
+        cancelButton.setAccessibilityLabel("Cancel sign-in")
+        cancelButton.isHidden = true
+        cancelButton.frame = NSRect(x: 130, y: 442, width: 80, height: 22)
+        root.addSubview(cancelButton)
+
+        // Restore a non-secret Client ID draft if the popover was dismissed to copy it.
+        if let draft = defaults.string(forKey: Self.clientIDDraftKey), !draft.isEmpty {
+            clientIDField.stringValue = draft
+        }
+
+        dashboardButton.nextKeyView = copyButton
+        copyButton.nextKeyView = clientIDField
+        clientIDField.nextKeyView = soloistKeyField
+        soloistKeyField.nextKeyView = signInButton
     }
 
     private func addField(_ field: NSTextField, label: NSTextField, placeholder: String, y: CGFloat) {
@@ -145,6 +186,7 @@ final class OnboardingViewController: NSViewController {
             string: placeholder, attributes: [.foregroundColor: PicoSpotTheme.tertiaryText]
         )
         field.setAccessibilityLabel(label.stringValue)
+        field.delegate = self
         field.target = self
         field.action = #selector(submit)
         field.frame = NSRect(x: 10, y: 7, width: 282, height: 18)
@@ -157,6 +199,15 @@ final class OnboardingViewController: NSViewController {
         clientIDField.isEnabled = !busy
         soloistKeyField.isEnabled = !busy
         signInButton.title = busy ? "Authorizing…" : "Sign in with Spotify"
+        cancelButton.isHidden = !busy
+        if busy {
+            statusLabel.textColor = PicoSpotTheme.secondaryText
+            statusLabel.stringValue = "Finish signing in in your browser…"
+            statusLabel.isHidden = false
+        } else if statusLabel.stringValue == "Finish signing in in your browser…" {
+            statusLabel.stringValue = ""
+            statusLabel.isHidden = true
+        }
         if let message {
             showError(message)
         }
@@ -165,6 +216,7 @@ final class OnboardingViewController: NSViewController {
     func showError(_ message: String) {
         statusLabel.isHidden = message.isEmpty
         statusLabel.stringValue = message
+        statusLabel.textColor = message.isEmpty ? PicoSpotTheme.secondaryText : .systemRed
     }
 
     func setSoloistBinaryMissing(_ missing: Bool) {
@@ -177,6 +229,7 @@ final class OnboardingViewController: NSViewController {
 
     func focusClientID() {
         view.window?.makeFirstResponder(clientIDField)
+        updateFocusBorders()
     }
 
     func prefillClientID(_ clientID: String) {
@@ -194,9 +247,40 @@ final class OnboardingViewController: NSViewController {
     func clearFields() {
         clientIDField.stringValue = ""
         soloistKeyField.stringValue = ""
+        clearSavedDraft()
         copyFeedbackTask?.cancel()
         copyFeedbackTask = nil
         copyButton.title = "Copy"
+    }
+
+    func clearSavedDraft() {
+        defaults.removeObject(forKey: Self.clientIDDraftKey)
+    }
+
+    // MARK: NSTextFieldDelegate
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard let field = obj.object as? NSTextField, field === clientIDField else { return }
+        let text = clientIDField.stringValue
+        if text.isEmpty {
+            defaults.removeObject(forKey: Self.clientIDDraftKey)
+        } else {
+            defaults.set(text, forKey: Self.clientIDDraftKey)
+        }
+    }
+
+    func controlTextDidBeginEditing(_ obj: Notification) {
+        updateFocusBorders()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        updateFocusBorders()
+    }
+
+    private func updateFocusBorders() {
+        for case let box as SetupFieldBackground in view.subviews {
+            box.needsDisplay = true
+        }
     }
 
     @objc private func openDashboard() {
@@ -208,7 +292,15 @@ final class OnboardingViewController: NSViewController {
     @objc private func copyRedirectURI() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(OAuthPKCEClient.redirectURI, forType: .string)
-        copyButton.title = "Copied"
+        copyButton.title = "Copied ✓"
+        NSAccessibility.post(
+            element: copyButton,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: "Redirect URI copied",
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+        )
         copyFeedbackTask?.cancel()
         copyFeedbackTask = Task { [weak self] in
             do {
@@ -220,11 +312,26 @@ final class OnboardingViewController: NSViewController {
         }
     }
 
+    @objc private func cancelSignIn() {
+        onCancelSignIn?()
+        setBusy(false)
+    }
+
     @objc private func submit() {
         guard !isBusy else { return }
         let enteredClientID = clientIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !enteredClientID.isEmpty else {
             showError("Enter your Spotify Developer Client ID to continue.")
+            focusClientID()
+            return
+        }
+        let looksLikeURL = enteredClientID.contains("://")
+            || enteredClientID.lowercased().hasPrefix("http")
+            || enteredClientID.lowercased().contains("spotify.com")
+            || enteredClientID.contains("/")
+        let containsWhitespace = enteredClientID.contains { $0.isWhitespace }
+        if looksLikeURL || containsWhitespace {
+            showError("That doesn’t look like a Client ID. Paste the Client ID from your Spotify app, not a URL or extra words.")
             focusClientID()
             return
         }
@@ -239,6 +346,17 @@ private final class FlippedView: NSView {
 }
 
 private final class SetupFieldBackground: NSView {
+    private var isFieldFocused: Bool {
+        guard let window, let responder = window.firstResponder else { return false }
+        for case let field as NSTextField in subviews {
+            if responder === field { return true }
+            if let editor = responder as? NSTextView, (editor.delegate as AnyObject?) === field {
+                return true
+            }
+        }
+        return false
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: 7, yRadius: 7)
         PicoSpotTheme.fieldFill.setFill()
@@ -246,11 +364,19 @@ private final class SetupFieldBackground: NSView {
         PicoSpotTheme.subtleBorder.setStroke()
         path.lineWidth = 0.5
         path.stroke()
+
+        if isFieldFocused {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7)
+            PicoSpotTheme.fallbackAccent.setStroke()
+            ring.lineWidth = 1.5
+            ring.stroke()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
         if let field = subviews.first(where: { ($0 as? NSTextField)?.isEditable == true }) {
             window?.makeFirstResponder(field)
+            superview?.subviews.compactMap { $0 as? SetupFieldBackground }.forEach { $0.needsDisplay = true }
         } else {
             super.mouseDown(with: event)
         }
