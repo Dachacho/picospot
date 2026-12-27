@@ -45,6 +45,7 @@ final class LibraryTableRowView: NSTableRowView {
     override func mouseEntered(with event: NSEvent) {
         guard isSelectableRow else { return }
         isHovered = true
+        (view(atColumn: 0) as? TrackRowView)?.setRowHovered(true)
         needsDisplay = true
     }
 
@@ -55,6 +56,7 @@ final class LibraryTableRowView: NSTableRowView {
     func clearHover() {
         guard isHovered else { return }
         isHovered = false
+        (view(atColumn: 0) as? TrackRowView)?.setRowHovered(false)
         needsDisplay = true
     }
 
@@ -79,14 +81,35 @@ final class TrackRowView: NSTableCellView {
         case back
     }
 
+    struct HoverActions {
+        var isSaved: Bool = false
+        var onToggleLike: (() -> Void)?
+        var onAddToQueue: (() -> Void)?
+        var onQuickPlay: (() -> Void)?
+        var onRemoveRecent: (() -> Void)?
+
+        var hasAny: Bool {
+            onToggleLike != nil || onAddToQueue != nil || onQuickPlay != nil || onRemoveRecent != nil
+        }
+    }
+
     private let cover = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let durationLabel = NSTextField(labelWithString: "")
     private let playingBars = PlaybackBarsView()
     private let chevron = NSImageView()
+    private let likeButton = QuietSymbolButton()
+    private let queueButton = QuietSymbolButton()
+    private let quickPlayButton = QuietSymbolButton()
+    private let removeRecentButton = QuietSymbolButton()
     private var artworkTask: Task<Void, Never>?
     private var isBack = false
+    private var isRowHovered = false
+    private var showsPlayingBarsWhenResting = false
+    private var showsDurationWhenResting = false
+    private var showsChevronWhenResting = false
+    private var hoverActions = HoverActions()
 
     override var isFlipped: Bool { true }
 
@@ -108,7 +131,38 @@ final class TrackRowView: NSTableCellView {
         durationLabel.textColor = PicoSpotTheme.tertiaryText
         durationLabel.alignment = .right
         chevron.contentTintColor = PicoSpotTheme.tertiaryText
-        for subview in [cover, titleLabel, subtitleLabel, durationLabel, playingBars, chevron] {
+
+        likeButton.cornerRadius = 11
+        likeButton.target = self
+        likeButton.action = #selector(likePressed)
+        likeButton.isHidden = true
+
+        queueButton.setSymbol("text.badge.plus", pointSize: 11.5, weight: .medium, accessibility: "Add to Queue")
+        queueButton.normalTint = PicoSpotTheme.secondaryText
+        queueButton.cornerRadius = 11
+        queueButton.toolTip = "Add to Queue"
+        queueButton.target = self
+        queueButton.action = #selector(queuePressed)
+        queueButton.isHidden = true
+
+        quickPlayButton.setSymbol("play.fill", pointSize: 10.5, weight: .semibold, accessibility: "Play")
+        quickPlayButton.normalTint = PicoSpotTheme.primaryInk
+        quickPlayButton.cornerRadius = 11
+        quickPlayButton.toolTip = "Play"
+        quickPlayButton.target = self
+        quickPlayButton.action = #selector(quickPlayPressed)
+        quickPlayButton.isHidden = true
+
+        removeRecentButton.setSymbol("xmark", pointSize: 10.5, weight: .semibold, accessibility: "Remove from recent searches")
+        removeRecentButton.normalTint = PicoSpotTheme.secondaryText
+        removeRecentButton.cornerRadius = 11
+        removeRecentButton.toolTip = "Remove"
+        removeRecentButton.target = self
+        removeRecentButton.action = #selector(removeRecentPressed)
+        removeRecentButton.isHidden = true
+
+        for subview in [cover, titleLabel, subtitleLabel, durationLabel, playingBars, chevron,
+                        likeButton, queueButton, quickPlayButton, removeRecentButton] {
             addSubview(subview)
         }
         updateCoverColors()
@@ -143,8 +197,17 @@ final class TrackRowView: NSTableCellView {
     override func layout() {
         super.layout()
         let mid = bounds.midY
+        let activeHoverButtons = visibleHoverButtons()
+        let hoverWidth: CGFloat = activeHoverButtons.isEmpty ? 0 : CGFloat(activeHoverButtons.count) * 24 + 14
         let leading: CGFloat = isBack ? 34 : 58
-        let trailing: CGFloat = isBack ? 17 : (durationLabel.isHidden ? 40 : 65)
+        let trailing: CGFloat
+        if isBack {
+            trailing = 17
+        } else if !activeHoverButtons.isEmpty {
+            trailing = hoverWidth + 8
+        } else {
+            trailing = durationLabel.isHidden ? 40 : 65
+        }
         let width = max(0, bounds.width - leading - trailing)
         cover.frame = NSRect(x: 16, y: mid - 16, width: 32, height: 32)
         titleLabel.frame = NSRect(x: leading, y: mid - (subtitleLabel.isHidden ? 8 : 16), width: width, height: 17)
@@ -152,10 +215,84 @@ final class TrackRowView: NSTableCellView {
         durationLabel.frame = NSRect(x: bounds.width - 60, y: mid - 7, width: 44, height: 16)
         playingBars.frame = NSRect(x: bounds.width - 33, y: mid - 7, width: 14, height: 14)
         chevron.frame = NSRect(x: isBack ? 16 : bounds.width - 29, y: mid - 7, width: 12, height: 14)
+
+        var rightEdge = bounds.width - 14
+        for button in activeHoverButtons.reversed() {
+            button.frame = NSRect(x: rightEdge - 22, y: mid - 11, width: 22, height: 22)
+            rightEdge -= 24
+        }
     }
 
-    func configure(title: String, subtitle: String, style: Style, artworkURL: URL?, cache: ArtworkCache) {
+    private func visibleHoverButtons() -> [NSButton] {
+        guard isRowHovered, !isBack, hoverActions.hasAny else { return [] }
+        var buttons: [NSButton] = []
+        if hoverActions.onQuickPlay != nil { buttons.append(quickPlayButton) }
+        if hoverActions.onToggleLike != nil { buttons.append(likeButton) }
+        if hoverActions.onAddToQueue != nil { buttons.append(queueButton) }
+        if hoverActions.onRemoveRecent != nil { buttons.append(removeRecentButton) }
+        return buttons
+    }
+
+    func setRowHovered(_ hovered: Bool) {
+        guard isRowHovered != hovered else { return }
+        isRowHovered = hovered
+        updateHoverControlsVisibility()
+    }
+
+    private func updateHoverControlsVisibility() {
+        let showActions = isRowHovered && !isBack && hoverActions.hasAny
+        quickPlayButton.isHidden = !(showActions && hoverActions.onQuickPlay != nil)
+        likeButton.isHidden = !(showActions && hoverActions.onToggleLike != nil)
+        queueButton.isHidden = !(showActions && hoverActions.onAddToQueue != nil)
+        removeRecentButton.isHidden = !(showActions && hoverActions.onRemoveRecent != nil)
+
+        durationLabel.isHidden = showActions || !showsDurationWhenResting
+        playingBars.isHidden = showActions || !showsPlayingBarsWhenResting
+        chevron.isHidden = (showActions && !isBack) || !showsChevronWhenResting
+        needsLayout = true
+    }
+
+    private func updateLikeButtonAppearance() {
+        let saved = hoverActions.isSaved
+        likeButton.setSymbol(
+            saved ? "heart.fill" : "heart",
+            pointSize: 11.5,
+            weight: .medium,
+            accessibility: saved ? "Remove from Liked Songs" : "Like Song"
+        )
+        likeButton.normalTint = saved ? PicoSpotTheme.fallbackAccent : PicoSpotTheme.secondaryText
+        likeButton.toolTip = saved ? "Remove from Liked Songs" : "Like Song"
+    }
+
+    @objc private func likePressed() {
+        hoverActions.isSaved.toggle()
+        updateLikeButtonAppearance()
+        hoverActions.onToggleLike?()
+    }
+
+    @objc private func queuePressed() {
+        hoverActions.onAddToQueue?()
+    }
+
+    @objc private func quickPlayPressed() {
+        hoverActions.onQuickPlay?()
+    }
+
+    @objc private func removeRecentPressed() {
+        hoverActions.onRemoveRecent?()
+    }
+
+    func configure(
+        title: String,
+        subtitle: String,
+        style: Style,
+        artworkURL: URL?,
+        cache: ArtworkCache,
+        hoverActions: HoverActions = HoverActions()
+    ) {
         resetContent()
+        self.hoverActions = hoverActions
+        updateLikeButtonAppearance()
         titleLabel.stringValue = title
         titleLabel.font = .systemFont(ofSize: 13.25, weight: .regular)
         titleLabel.textColor = PicoSpotTheme.primaryInk
@@ -169,37 +306,43 @@ final class TrackRowView: NSTableCellView {
             kind = "Song"
             if let accent {
                 titleLabel.font = .systemFont(ofSize: 13.25, weight: .medium)
+                showsPlayingBarsWhenResting = true
                 playingBars.isHidden = false
                 updatePlaybackAccent(accent)
                 playingBars.isExpanded = isPlaying
                 state = isPlaying ? "Playing" : "Paused"
             } else if durationMs > 0 {
                 durationLabel.stringValue = NowPlayingView.formatTime(UInt32(clamping: durationMs))
+                showsDurationWhenResting = true
                 durationLabel.isHidden = false
             }
         case .playlist(let count):
             kind = "Playlist"
             symbol = "music.note.list"
             subtitleLabel.stringValue = count.map { $0 == 1 ? "1 track" : "\($0) tracks" } ?? "Playlist"
+            showsChevronWhenResting = true
             chevron.isHidden = false
         case .artist:
             kind = "Artist"
             symbol = "person.fill"
             cover.layer?.cornerRadius = 16
+            showsChevronWhenResting = true
             chevron.isHidden = false
         case .album:
             kind = "Album"
             symbol = "opticaldisc"
+            showsChevronWhenResting = true
             chevron.isHidden = false
         case .back:
             kind = "Back"
             isBack = true
             cover.isHidden = true
+            showsChevronWhenResting = true
             chevron.isHidden = false
             titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
             titleLabel.textColor = PicoSpotTheme.secondaryText
         }
-        if !chevron.isHidden {
+        if showsChevronWhenResting {
             chevron.image = NSImage(systemSymbolName: isBack ? "chevron.left" : "chevron.right", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
         }
@@ -210,6 +353,7 @@ final class TrackRowView: NSTableCellView {
         let description = [title, subtitleLabel.stringValue, durationLabel.stringValue, state]
             .filter { !$0.isEmpty }.joined(separator: ", ")
         setAccessibilityLabel(description.isEmpty ? kind : "\(kind), \(description)")
+        updateHoverControlsVisibility()
         needsLayout = true
 
         guard !isBack else { return }
@@ -235,7 +379,7 @@ final class TrackRowView: NSTableCellView {
     }
 
     func updatePlaybackAccent(_ color: NSColor) {
-        guard !playingBars.isHidden else { return }
+        guard showsPlayingBarsWhenResting else { return }
         titleLabel.textColor = color
         playingBars.barColor = color
     }
@@ -245,6 +389,10 @@ final class TrackRowView: NSTableCellView {
     var debugDuration: String { durationLabel.stringValue }
     var debugShowsPlayingBars: Bool { !playingBars.isHidden }
     var debugThumbnail: NSImage? { cover.imageScaling == .scaleNone ? nil : cover.image }
+    func debugClickLike() { likePressed() }
+    func debugClickQueue() { queuePressed() }
+    func debugClickQuickPlay() { quickPlayPressed() }
+    func debugClickRemoveRecent() { removeRecentPressed() }
 
     override func prepareForReuse() {
         super.prepareForReuse()
@@ -256,10 +404,19 @@ final class TrackRowView: NSTableCellView {
         artworkTask = nil
         cover.image = nil
         cover.isHidden = false
-        if !playingBars.isHidden {
+        if showsPlayingBarsWhenResting {
             titleLabel.textColor = PicoSpotTheme.primaryInk
             playingBars.barColor = PicoSpotTheme.fallbackAccent
         }
+        showsPlayingBarsWhenResting = false
+        showsDurationWhenResting = false
+        showsChevronWhenResting = false
+        isRowHovered = false
+        hoverActions = HoverActions()
+        likeButton.isHidden = true
+        queueButton.isHidden = true
+        quickPlayButton.isHidden = true
+        removeRecentButton.isHidden = true
         playingBars.isHidden = true
         chevron.isHidden = true
         isBack = false
