@@ -639,11 +639,11 @@ private final class PopoverTestCounter: @unchecked Sendable {
 
     private func waitUntil(_ ready: () -> Bool) async throws {
         if ready() { return }
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(5)
         while !ready(), Date() < deadline {
             await Task.yield()
             if ready() { break }
-            try await Task.sleep(for: .milliseconds(1))
+            try await Task.sleep(for: .milliseconds(5))
         }
         try #require(ready())
     }

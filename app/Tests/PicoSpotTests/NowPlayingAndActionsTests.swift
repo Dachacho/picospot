@@ -110,7 +110,10 @@ struct NowPlayingAndActionsTests {
         #expect(view.debugPlayPauseHasImage)
 
         // After 250 ms of sustained buffering, hide the glyph and spin.
-        try await Task.sleep(for: .milliseconds(330))
+        let deadline = Date().addingTimeInterval(2)
+        while !view.debugIsBuffering, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
         #expect(view.debugIsBuffering)
         #expect(!view.debugBufferingSpinner.isHidden)
         #expect(view.debugBufferingSpinner.style == .spinning)

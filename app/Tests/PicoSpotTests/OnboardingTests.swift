@@ -25,7 +25,7 @@ import Testing
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let setup = OnboardingViewController(defaults: defaults)
+        let setup = OnboardingViewController(defaults: defaults, copyFeedbackResetDelay: .milliseconds(50))
         setup.loadViewIfNeeded()
         let view = setup.view
         let clientField = try clientIDField(in: view)
@@ -74,7 +74,7 @@ import Testing
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let setup = OnboardingViewController(defaults: defaults)
+        let setup = OnboardingViewController(defaults: defaults, copyFeedbackResetDelay: .milliseconds(50))
         setup.loadViewIfNeeded()
         let view = setup.view
         let copyButton = try #require(view.descendant(NSButton.self) { $0.title == "Copy" })
@@ -93,7 +93,10 @@ import Testing
         )
         #expect(copySize.width <= copyButton.bounds.width)
 
-        try await Task.sleep(for: .milliseconds(1650))
+        let deadline = Date().addingTimeInterval(2)
+        while copyButton.title != "Copy", Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(copyButton.title == "Copy")
     }
 
@@ -101,7 +104,7 @@ import Testing
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let setup = OnboardingViewController(defaults: defaults)
+        let setup = OnboardingViewController(defaults: defaults, copyFeedbackResetDelay: .milliseconds(50))
         setup.loadViewIfNeeded()
         let view = setup.view
         let cancelButton = try #require(view.descendant(NSButton.self) { $0.title == "Cancel" })
@@ -137,7 +140,7 @@ import Testing
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let setup = OnboardingViewController(defaults: defaults)
+        let setup = OnboardingViewController(defaults: defaults, copyFeedbackResetDelay: .milliseconds(50))
         setup.loadViewIfNeeded()
         let view = setup.view
         let clientField = try clientIDField(in: view)
@@ -177,7 +180,7 @@ import Testing
         let (defaults, suite) = makeDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let setup = OnboardingViewController(defaults: defaults)
+        let setup = OnboardingViewController(defaults: defaults, copyFeedbackResetDelay: .milliseconds(50))
         setup.loadViewIfNeeded()
         let view = setup.view
         let dashboard = try #require(view.descendant(NSButton.self) { $0.title.hasPrefix("Open Spotify Dashboard") })

@@ -10,6 +10,7 @@ final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
     static let clientIDDraftKey = "onboardingClientIDDraft"
 
     private let defaults: UserDefaults
+    private let copyFeedbackResetDelay: Duration
 
     private let headerBars = PlaybackBarsView()
     private let wordmarkLabel = NSTextField(labelWithString: "picospot")
@@ -39,8 +40,9 @@ final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
     private var isBusy = false
     private var copyFeedbackTask: Task<Void, Never>?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, copyFeedbackResetDelay: Duration = .seconds(1.5)) {
         self.defaults = defaults
+        self.copyFeedbackResetDelay = copyFeedbackResetDelay
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -302,9 +304,10 @@ final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
             ]
         )
         copyFeedbackTask?.cancel()
+        let resetDelay = copyFeedbackResetDelay
         copyFeedbackTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .seconds(1.5))
+                try await Task.sleep(for: resetDelay)
             } catch {
                 return
             }
