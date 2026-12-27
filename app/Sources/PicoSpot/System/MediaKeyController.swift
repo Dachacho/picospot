@@ -10,18 +10,32 @@ final class MediaKeyController: NSObject {
     var onNext: (() -> Bool)?
     var onPrevious: (() -> Bool)?
     var onSeek: ((UInt32) -> Bool)?
+    var onToggleLike: (() -> Bool)?
+    var onSetShuffle: ((Bool) -> Bool)?
+    var onSetRepeat: ((RepeatMode) -> Bool)?
 
     private var title: String?
     private var artist: String?
     private var album: String?
+    private var uri: String?
     private var durationMs: UInt32 = 0
     private var elapsedMs: UInt32 = 0
     private var playbackState: PlaybackState = .stopped
     private var artwork: NSImage?
     private var cachedMediaArtwork: MPMediaItemArtwork?
+    private var isLiked = false
     private var lastPushedPositionDate: Date?
     private var lastPushedPositionMs: UInt32 = 0
     private var commandsRegistered = false
+
+    /// Monotonic counters for verifying snapshot pushes in unit tests.
+    private(set) var snapshotGeneration: UInt64 = 0
+    private(set) var pushCount: Int = 0
+
+    private var hasTrack: Bool {
+        guard let title else { return false }
+        return !title.isEmpty
+    }
 
     override init() {
         super.init()
@@ -50,6 +64,29 @@ final class MediaKeyController: NSObject {
         center.changePlaybackPositionCommand.isEnabled = true
         center.changePlaybackPositionCommand.addTarget(self, action: #selector(handleChangePosition(_:)))
 
+        center.likeCommand.isEnabled = true
+        center.likeCommand.isActive = isLiked
+        center.likeCommand.addTarget(self, action: #selector(handleToggleLike(_:)))
+
+        center.changeShuffleModeCommand.isEnabled = true
+        center.changeShuffleModeCommand.currentShuffleType = .off
+        center.changeShuffleModeCommand.addTarget(self, action: #selector(handleChangeShuffle(_:)))
+
+        center.changeRepeatModeCommand.isEnabled = true
+        center.changeRepeatModeCommand.currentRepeatType = .off
+        center.changeRepeatModeCommand.addTarget(self, action: #selector(handleChangeRepeat(_:)))
+
+        // Explicitly disable unsupported commands so Control Center, AirPods and
+        // Lock Screen never display ghost or displacing controls.
+        center.skipForwardCommand.isEnabled = false
+        center.skipBackwardCommand.isEnabled = false
+        center.seekForwardCommand.isEnabled = false
+        center.seekBackwardCommand.isEnabled = false
+        center.changePlaybackRateCommand.isEnabled = false
+        center.ratingCommand.isEnabled = false
+        center.dislikeCommand.isEnabled = false
+        center.bookmarkCommand.isEnabled = false
+
         commandsRegistered = true
     }
 
@@ -62,19 +99,73 @@ final class MediaKeyController: NSObject {
         center.nextTrackCommand.removeTarget(self)
         center.previousTrackCommand.removeTarget(self)
         center.changePlaybackPositionCommand.removeTarget(self)
+        center.likeCommand.removeTarget(self)
+        center.changeShuffleModeCommand.removeTarget(self)
+        center.changeRepeatModeCommand.removeTarget(self)
         commandsRegistered = false
+    }
+
+    // MARK: Command State
+
+    /// Enables or disables every transport, like, mode and seek command.
+    func setTransportEnabled(_ enabled: Bool) {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = enabled
+        center.pauseCommand.isEnabled = enabled
+        center.togglePlayPauseCommand.isEnabled = enabled
+        center.nextTrackCommand.isEnabled = enabled
+        center.previousTrackCommand.isEnabled = enabled
+        center.likeCommand.isEnabled = enabled
+        center.changeShuffleModeCommand.isEnabled = enabled
+        center.changeRepeatModeCommand.isEnabled = enabled
+        center.changePlaybackPositionCommand.isEnabled = enabled && hasTrack && durationMs > 0
+    }
+
+    func setLiked(_ liked: Bool) {
+        isLiked = liked
+        MPRemoteCommandCenter.shared().likeCommand.isActive = liked
+    }
+
+    func setShuffle(_ enabled: Bool) {
+        MPRemoteCommandCenter.shared().changeShuffleModeCommand.currentShuffleType = enabled ? .items : .off
+    }
+
+    func setRepeatMode(_ mode: RepeatMode) {
+        let repeatType: MPRepeatType
+        switch mode {
+        case .off:
+            repeatType = .off
+        case .context:
+            repeatType = .all
+        case .track:
+            repeatType = .one
+        }
+        MPRemoteCommandCenter.shared().changeRepeatModeCommand.currentRepeatType = repeatType
     }
 
     // MARK: Now Playing Info
 
-    func updateTrack(_ track: EngineTrack?) {
+    /// Atomic snapshot update: track metadata, artwork and liked state are applied
+    /// together and published with a single Now Playing push.
+    func updateTrack(_ track: EngineTrack?, artwork: NSImage? = nil, isLiked: Bool? = nil) {
         title = track?.title
         artist = track?.artist
         album = track?.album
+        uri = track?.uri
         durationMs = track?.durationMs ?? 0
         elapsedMs = 0
-        artwork = nil
-        cachedMediaArtwork = nil
+        self.artwork = artwork
+        cachedMediaArtwork = artwork.map { Self.makeMediaArtwork(for: $0) }
+        let liked = isLiked ?? false
+        self.isLiked = liked
+        MPRemoteCommandCenter.shared().likeCommand.isActive = liked
+        lastPushedPositionDate = nil
+        lastPushedPositionMs = 0
+        if track != nil {
+            setTransportEnabled(true)
+        } else {
+            setTransportEnabled(false)
+        }
         pushNowPlayingInfo()
     }
 
@@ -87,25 +178,32 @@ final class MediaKeyController: NSObject {
     func setPlaybackState(_ state: PlaybackState) {
         let changed = playbackState != state
         playbackState = state
+        if state == .playing || state == .paused {
+            setTransportEnabled(true)
+        }
         guard changed else { return }
         MPNowPlayingInfoCenter.default().playbackState = Self.nowPlayingState(for: state)
         pushNowPlayingInfo()
     }
 
-    func setPosition(_ positionMs: UInt32, durationMs: UInt32) {
+    func setPosition(_ positionMs: UInt32, durationMs: UInt32, force: Bool = false) {
         let durationChanged = durationMs > 0 && durationMs != self.durationMs
         if durationMs > 0 {
             self.durationMs = durationMs
         }
-        elapsedMs = positionMs
-        if !durationChanged, let lastDate = lastPushedPositionDate {
+        let effectiveDuration = self.durationMs
+        let clampedPosition = effectiveDuration > 0 ? min(positionMs, effectiveDuration) : positionMs
+        elapsedMs = clampedPosition
+        MPRemoteCommandCenter.shared().changePlaybackPositionCommand.isEnabled = hasTrack && effectiveDuration > 0
+
+        if !force, !durationChanged, let lastDate = lastPushedPositionDate {
             let expectedMs: Double
             if playbackState == .playing {
                 expectedMs = Double(lastPushedPositionMs) + Date().timeIntervalSince(lastDate) * 1000.0
             } else {
                 expectedMs = Double(lastPushedPositionMs)
             }
-            if abs(Double(positionMs) - expectedMs) < 1500.0 {
+            if abs(Double(clampedPosition) - expectedMs) < 1500.0 {
                 return
             }
         }
@@ -116,37 +214,58 @@ final class MediaKeyController: NSObject {
         title = nil
         artist = nil
         album = nil
+        uri = nil
         durationMs = 0
         elapsedMs = 0
         artwork = nil
         cachedMediaArtwork = nil
+        isLiked = false
         lastPushedPositionDate = nil
         lastPushedPositionMs = 0
         playbackState = .stopped
+        setTransportEnabled(false)
+        MPRemoteCommandCenter.shared().likeCommand.isActive = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
     }
 
-    private func pushNowPlayingInfo() {
-        guard let title, !title.isEmpty else {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            lastPushedPositionDate = nil
-            return
-        }
+    /// Builds the exact Now Playing dictionary without touching the system daemon.
+    func buildNowPlayingInfo() -> [String: Any]? {
+        guard let title, !title.isEmpty else { return nil }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: artist ?? "",
-            MPMediaItemPropertyAlbumTitle: album ?? "",
             MPMediaItemPropertyPlaybackDuration: Double(durationMs) / 1000.0,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(elapsedMs) / 1000.0,
             MPNowPlayingInfoPropertyPlaybackRate: playbackState == .playing ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
         ]
+        if let artist, !artist.isEmpty {
+            info[MPMediaItemPropertyArtist] = artist
+        }
+        if let album, !album.isEmpty {
+            info[MPMediaItemPropertyAlbumTitle] = album
+        }
+        if let uri, !uri.isEmpty {
+            info[MPNowPlayingInfoPropertyExternalContentIdentifier] = uri
+        }
         if let cachedMediaArtwork {
             info[MPMediaItemPropertyArtwork] = cachedMediaArtwork
         }
+        return info
+    }
+
+    private func pushNowPlayingInfo() {
+        snapshotGeneration &+= 1
+        guard let info = buildNowPlayingInfo() else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            lastPushedPositionDate = nil
+            return
+        }
         lastPushedPositionDate = Date()
         lastPushedPositionMs = elapsedMs
+        pushCount += 1
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = Self.nowPlayingState(for: playbackState)
     }
@@ -198,6 +317,45 @@ final class MediaKeyController: NSObject {
         (onPrevious?() ?? false) ? .success : .commandFailed
     }
 
+    @objc private func handleToggleLike(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        if let onToggleLike {
+            let nowLiked = onToggleLike()
+            setLiked(nowLiked)
+            return .success
+        }
+        return .commandFailed
+    }
+
+    @objc private func handleChangeShuffle(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard let shuffleEvent = event as? MPChangeShuffleModeCommandEvent else {
+            return .commandFailed
+        }
+        let enabled = shuffleEvent.shuffleType != .off
+        guard onSetShuffle?(enabled) ?? false else { return .commandFailed }
+        setShuffle(enabled)
+        return .success
+    }
+
+    @objc private func handleChangeRepeat(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        guard let repeatEvent = event as? MPChangeRepeatModeCommandEvent else {
+            return .commandFailed
+        }
+        let mode: RepeatMode
+        switch repeatEvent.repeatType {
+        case .off:
+            mode = .off
+        case .all:
+            mode = .context
+        case .one:
+            mode = .track
+        @unknown default:
+            mode = .off
+        }
+        guard onSetRepeat?(mode) ?? false else { return .commandFailed }
+        setRepeatMode(mode)
+        return .success
+    }
+
     @objc private func handleChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
             return .commandFailed
@@ -206,8 +364,11 @@ final class MediaKeyController: NSObject {
         guard positionTime.isFinite, positionTime >= 0 else {
             return .commandFailed
         }
-        let ms = UInt32(min(Double(UInt32.max), positionTime * 1000.0))
-        elapsedMs = ms
-        return (onSeek?(ms) ?? false) ? .success : .commandFailed
+        let rawMs = UInt32(min(Double(UInt32.max), positionTime * 1000.0))
+        let duration = durationMs
+        let ms = duration > 0 ? min(rawMs, duration) : rawMs
+        guard onSeek?(ms) ?? false else { return .commandFailed }
+        setPosition(ms, durationMs: duration, force: true)
+        return .success
     }
 }
