@@ -16,6 +16,7 @@ final class NowPlayingView: NSView {
     var onOpenActions: (() -> Void)?
     var onOpenDevices: (() -> Void)?
     var onActivateSelection: (() -> Void)?
+    var onCancelScrub: (() -> Void)?
 
     private let actionsTrigger = ShortcutButton(title: "Actions", keys: ["⌘", "K"])
     private let primaryTrigger = ShortcutButton(title: "", keys: ["↵"])
@@ -45,6 +46,11 @@ final class NowPlayingView: NSView {
     private let playPauseButton = QuietSymbolButton()
     private let nextButton = QuietSymbolButton()
     private let repeatButton = QuietSymbolButton()
+    private let bufferingSpinner = NSProgressIndicator()
+    private var bufferingTask: Task<Void, Never>?
+    private var isBufferingSpinnerVisible = false
+    private var isMuted = false
+    private var activeDeviceName: String?
 
     private var hasTrack = false
     private var durationMs: UInt32 = 0
@@ -69,6 +75,10 @@ final class NowPlayingView: NSView {
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         setupViews()
+    }
+
+    deinit {
+        bufferingTask?.cancel()
     }
 
     private func setupViews() {
@@ -118,6 +128,13 @@ final class NowPlayingView: NSView {
         playPauseButton.normalTint = PicoSpotTheme.solidSurface
         playPauseButton.hoverFillColor = PicoSpotTheme.secondaryControlInk
         playPauseButton.pressedFillColor = PicoSpotTheme.secondaryText
+        bufferingSpinner.style = .spinning
+        bufferingSpinner.controlSize = .small
+        bufferingSpinner.isIndeterminate = true
+        bufferingSpinner.isDisplayedWhenStopped = false
+        bufferingSpinner.frame = NSRect(x: 8, y: 8, width: 16, height: 16)
+        bufferingSpinner.isHidden = true
+        playPauseButton.addSubview(bufferingSpinner)
 
         button(nextButton, x: 309, action: #selector(nextPressed), hint: "Next (⌘])")
         nextButton.setSymbol("forward.fill", pointSize: 13, accessibility: "Next track")
@@ -187,7 +204,17 @@ final class NowPlayingView: NSView {
         }
         for (button, enabled) in [(shuffleButton, shuffleOn), (repeatButton, repeatMode != .off)] where enabled && hasTrack {
             accent.setFill()
-            NSBezierPath(ovalIn: NSRect(x: button.frame.midX - 1.25, y: 116.5, width: 2.5, height: 2.5)).fill()
+            NSBezierPath(
+                roundedRect: NSRect(x: button.frame.midX - 4, y: 116.5, width: 8, height: 2),
+                xRadius: 1,
+                yRadius: 1
+            ).fill()
+        }
+        if activeDeviceName != nil {
+            accent.setFill()
+            NSBezierPath(
+                ovalIn: NSRect(x: devicesButton.frame.maxX - 7, y: devicesButton.frame.minY + 4, width: 4.5, height: 4.5)
+            ).fill()
         }
         if !primaryTrigger.isHidden {
             PicoSpotTheme.divider.setFill()
@@ -215,10 +242,84 @@ final class NowPlayingView: NSView {
         needsDisplay = true
     }
 
+    /// Refreshes colors after Reduce Transparency, Increase Contrast, or appearance changes.
+    func refreshAccessibilityDisplayOptions() {
+        titleLabel.textColor = PicoSpotTheme.primaryInk
+        artistLabel.refreshAppearance()
+        for label in [currentTimeLabel, durationTimeLabel] {
+            label.textColor = PicoSpotTheme.secondaryText
+        }
+        previousButton.normalTint = PicoSpotTheme.secondaryControlInk
+        nextButton.normalTint = PicoSpotTheme.secondaryControlInk
+        devicesButton.normalTint = PicoSpotTheme.secondaryText
+        actionsTrigger.needsDisplay = true
+        updateLayerColors()
+        updateActiveTints()
+        needsDisplay = true
+    }
+
     // MARK: State updates
 
     func cancelScrubbing() {
         scrubber.cancelDragging()
+        currentTimeLabel.stringValue = Self.formatTime(positionMs)
+        cancelBufferingIndicator()
+        onCancelScrub?()
+    }
+
+    // MARK: Buffering indicator (UX-12)
+
+    private func cancelBufferingIndicator() {
+        bufferingTask?.cancel()
+        bufferingTask = nil
+        stopBufferingSpinner()
+    }
+
+    private func stopBufferingSpinner() {
+        bufferingSpinner.stopAnimation(nil)
+        bufferingSpinner.isHidden = true
+        guard isBufferingSpinnerVisible else { return }
+        isBufferingSpinnerVisible = false
+        restorePlayPauseGlyph()
+    }
+
+    private func restorePlayPauseGlyph() {
+        let symbol = isPlaying ? "pause.fill" : "play.fill"
+        playPauseButton.setSymbol(symbol, pointSize: 13, weight: .semibold, accessibility: isPlaying ? "Pause" : "Play")
+    }
+
+    private func showBufferingSpinner() {
+        guard playbackState == .loading else { return }
+        isBufferingSpinnerVisible = true
+        playPauseButton.image = nil
+        bufferingSpinner.isHidden = false
+        bufferingSpinner.startAnimation(nil)
+        playPauseButton.setAccessibilityLabel("Buffering…")
+    }
+
+    // MARK: Non-color status indicators (UX-13, UX-24)
+
+    func setVolume(_ volume: UInt16) {
+        isMuted = (volume == 0)
+        actionsTrigger.toolTip = isMuted ? "Actions (⌘K) · Muted" : "Actions (⌘K)"
+        actionsTrigger.setAccessibilityLabel(isMuted ? "Actions (⌘K), Muted" : "Actions (⌘K)")
+        actionsTrigger.needsDisplay = true
+    }
+
+    func setActiveDeviceName(_ name: String?) {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        activeDeviceName = resolved
+        if let resolved {
+            devicesButton.toolTip = "Spotify Connect: \(resolved)"
+            devicesButton.setAccessibilityLabel("Spotify Connect: \(resolved)")
+            devicesButton.setAccessibilityValue(resolved)
+        } else {
+            devicesButton.toolTip = "Switch Spotify Connect device"
+            devicesButton.setAccessibilityLabel("Switch Spotify Connect device")
+            devicesButton.setAccessibilityValue(nil)
+        }
+        needsDisplay = true
     }
 
     func setTrack(_ track: EngineTrack?) {
@@ -232,6 +333,7 @@ final class NowPlayingView: NSView {
             artistLabel.toolTip = track.artist
             artistLabel.setAccessibilityValue(track.artist)
             artistLabel.isClickable = !track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            artistLabel.refreshAccessibility()
             if durationMs == 0 && track.durationMs > 0 {
                 setDuration(track.durationMs)
             } else if track.durationMs == 0 {
@@ -247,6 +349,7 @@ final class NowPlayingView: NSView {
             artistLabel.toolTip = nil
             artistLabel.setAccessibilityValue("")
             artistLabel.isClickable = false
+            artistLabel.refreshAccessibility()
             durationMs = 0
             positionMs = 0
             currentTimeLabel.stringValue = "0:00"
@@ -254,6 +357,7 @@ final class NowPlayingView: NSView {
             scrubber.update(fraction: 0, hasKnownDuration: false)
             setArtwork(nil)
         }
+        updateTimeLabelLayout()
         updateControlsEnabled()
     }
 
@@ -274,15 +378,29 @@ final class NowPlayingView: NSView {
     func setPlaybackState(_ state: PlaybackState) {
         playbackState = state
         isPlaying = (state == .playing)
+        cancelBufferingIndicator()
         let symbol = isPlaying ? "pause.fill" : "play.fill"
         playPauseButton.setSymbol(symbol, pointSize: 13, weight: .semibold, accessibility: isPlaying ? "Pause" : "Play")
         playPauseButton.alphaValue = (state == .loading ? 0.55 : 1.0)
         playPauseButton.toolTip = (state == .loading ? "Buffering…" : "Play / Pause")
+        if state == .loading {
+            // One-shot delay: only show the spinner if buffering lasts longer than 250 ms.
+            bufferingTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.showBufferingSpinner()
+            }
+        }
         updateControlsEnabled()
     }
 
     func setDuration(_ ms: UInt32) {
         durationMs = ms
+        updateTimeLabelLayout()
         if ms > 0 {
             durationTimeLabel.stringValue = Self.formatTime(ms)
             let fraction = Double(min(positionMs, ms)) / Double(ms)
@@ -290,6 +408,19 @@ final class NowPlayingView: NSView {
         } else {
             durationTimeLabel.stringValue = "—"
             scrubber.update(fraction: 0, hasKnownDuration: false)
+        }
+    }
+
+    private func updateTimeLabelLayout() {
+        if durationMs >= 3_600_000 {
+            // Reserve space for h:mm:ss so 1:23:45 never truncates.
+            currentTimeLabel.frame = NSRect(x: 10, y: 62.5, width: 50, height: 15)
+            scrubber.frame = NSRect(x: 67, y: 59, width: 206, height: 20)
+            durationTimeLabel.frame = NSRect(x: 280, y: 62.5, width: 50, height: 15)
+        } else {
+            currentTimeLabel.frame = NSRect(x: 14, y: 62.5, width: 40, height: 15)
+            scrubber.frame = NSRect(x: 57, y: 59, width: 226, height: 20)
+            durationTimeLabel.frame = NSRect(x: 286, y: 62.5, width: 40, height: 15)
         }
     }
 
@@ -360,8 +491,12 @@ final class NowPlayingView: NSView {
 
     static func formatTime(_ milliseconds: UInt32) -> String {
         let totalSeconds = Int(milliseconds / 1000)
-        let minutes = totalSeconds / 60
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
         let seconds = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
         return String(format: "%d:%02d", minutes, seconds)
     }
 
@@ -387,6 +522,21 @@ final class NowPlayingView: NSView {
     var debugPlaybackState: PlaybackState { playbackState }
     var debugShuffleFrame: NSRect { shuffleButton.frame }
     var debugRepeatFrame: NSRect { repeatButton.frame }
+    var debugCurrentTimeFrame: NSRect { currentTimeLabel.frame }
+    var debugDurationTimeFrame: NSRect { durationTimeLabel.frame }
+    var debugScrubberFrame: NSRect { scrubber.frame }
+    var debugIsBuffering: Bool { isBufferingSpinnerVisible }
+    var debugBufferingSpinner: NSProgressIndicator { bufferingSpinner }
+    var debugPlayPauseAlpha: CGFloat { playPauseButton.alphaValue }
+    var debugPlayPauseHasImage: Bool { playPauseButton.image != nil }
+    var debugPlayPauseTooltip: String { playPauseButton.toolTip ?? "" }
+    var debugActionsTooltip: String { actionsTrigger.toolTip ?? "" }
+    var debugDevicesTooltip: String { devicesButton.toolTip ?? "" }
+    var debugDevicesAccessibility: String { devicesButton.accessibilityLabel() ?? "" }
+    var debugActiveDeviceName: String? { activeDeviceName }
+    var debugShowsActiveDeviceIndicator: Bool { activeDeviceName != nil }
+    var debugIsMuted: Bool { isMuted }
+    var debugArtistLabel: ClickableArtistLabel { artistLabel }
 
     func debugClickShuffle() { shuffleButton.performClick(nil) }
     func debugClickRepeat() { repeatButton.performClick(nil) }
@@ -407,13 +557,19 @@ final class NowPlayingView: NSView {
 
 /// Artist label that behaves as a subtle link when a track is playing.
 @MainActor
-private final class ClickableArtistLabel: NSTextField {
+final class ClickableArtistLabel: NSTextField {
     var onClick: (() -> Void)?
     var isClickable = false {
         didSet {
             if oldValue != isClickable {
-                if !isClickable { isHovered = false }
+                if !isClickable {
+                    isHovered = false
+                    if window?.firstResponder === self {
+                        window?.makeFirstResponder(nil)
+                    }
+                }
                 updateAppearance()
+                refreshAccessibility()
                 window?.invalidateCursorRects(for: self)
             }
         }
@@ -429,13 +585,35 @@ private final class ClickableArtistLabel: NSTextField {
         isBordered = false
         isBezeled = false
         drawsBackground = false
-        focusRingType = .none
         alignment = .left
-        setAccessibilityRole(.staticText)
+        refreshAccessibility()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override var stringValue: String {
+        didSet {
+            if oldValue != stringValue {
+                refreshAccessibility()
+            }
+        }
+    }
+
+    override var acceptsFirstResponder: Bool { isClickable }
+
+    override func becomeFirstResponder() -> Bool {
+        guard isClickable else { return false }
+        let accepted = super.becomeFirstResponder()
+        needsDisplay = true
+        return accepted || isClickable
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        needsDisplay = true
+        return resigned
     }
 
     override func updateTrackingAreas() {
@@ -469,7 +647,27 @@ private final class ClickableArtistLabel: NSTextField {
             super.mouseDown(with: event)
             return
         }
+        window?.makeFirstResponder(self)
         onClick?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isClickable else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 49, 36, 76: // Space, Return, Enter
+            onClick?()
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isClickable else { return false }
+        onClick?()
+        return true
     }
 
     override func resetCursorRects() {
@@ -477,6 +675,33 @@ private final class ClickableArtistLabel: NSTextField {
         if isClickable {
             addCursorRect(bounds, cursor: .pointingHand)
         }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard isClickable, window?.firstResponder === self else { return }
+        let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: 3.5, yRadius: 3.5)
+        PicoSpotTheme.primaryInk.withAlphaComponent(0.78).setStroke()
+        ring.lineWidth = 1.5
+        ring.stroke()
+    }
+
+    func refreshAccessibility() {
+        setAccessibilityRole(isClickable ? .button : .staticText)
+        if isClickable {
+            let text = stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            setAccessibilityLabel(text.isEmpty ? "Artist" : text)
+            setAccessibilityHelp("Search for artist")
+        } else {
+            setAccessibilityLabel(nil)
+            setAccessibilityHelp(nil)
+        }
+        needsDisplay = true
+    }
+
+    func refreshAppearance() {
+        updateAppearance()
+        needsDisplay = true
     }
 
     private func updateAppearance() {

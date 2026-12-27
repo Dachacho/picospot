@@ -40,6 +40,8 @@ final class ActionsPanelView: NSView {
     private var repeatMode: RepeatMode = .off
     private var volume: UInt16 = 52428
     private var lastNonZeroVolume: UInt16 = 52428
+    private var activeDeviceName: String?
+    private var panelVisibilityToken = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -51,6 +53,18 @@ final class ActionsPanelView: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden {
+                layer?.removeAllAnimations()
+                layer?.transform = CATransform3DIdentity
+            } else {
+                alphaValue = 1
+                layer?.transform = CATransform3DIdentity
+            }
+        }
+    }
 
     private func setupViews() {
         wantsLayer = true
@@ -114,7 +128,7 @@ final class ActionsPanelView: NSView {
         muteButton.toolTip = "Mute / Unmute"
         volumeRow.addSubview(muteButton)
 
-        volumeSlider.frame = NSRect(x: 122, y: 5.5, width: 107, height: 24)
+        volumeSlider.frame = NSRect(x: 104, y: 5.5, width: 72, height: 24)
         volumeSlider.onChange = { [weak self] fraction in
             guard let self else { return }
             let next = UInt16(max(0, min(Double(UInt16.max), fraction * Double(UInt16.max))))
@@ -142,15 +156,70 @@ final class ActionsPanelView: NSView {
             self.panelView.layer?.backgroundColor = PicoSpotTheme.actionsSurface.cgColor
             self.panelView.layer?.borderColor = PicoSpotTheme.actionsBorder.cgColor
         }
+        muteButton.normalTint = PicoSpotTheme.primaryInk
+        volumeSlider.needsDisplay = true
+        rowViews.forEach { $0.refreshAppearance() }
         updateSelectionVisuals()
         needsDisplay = true
+    }
+
+    /// Live refresh after Reduce Transparency, Increase Contrast, or appearance changes.
+    func refreshAccessibilityDisplayOptions() {
+        updateColors()
+        needsDisplay = true
+    }
+
+    /// Restrained fade + lift transition (skipped when Reduce Motion is enabled).
+    func setPanelVisible(_ visible: Bool) {
+        panelVisibilityToken += 1
+        let token = panelVisibilityToken
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            layer?.removeAllAnimations()
+            layer?.transform = CATransform3DIdentity
+            alphaValue = visible ? 1 : 0
+            isHidden = !visible
+            return
+        }
+        if visible {
+            isHidden = false
+            alphaValue = 0
+            animateLift(from: 6, to: 0, duration: 0.16, timing: .easeOut)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.animator().alphaValue = 1
+            }
+        } else {
+            guard !isHidden else { return }
+            animateLift(from: 0, to: -4, duration: 0.11, timing: .easeIn)
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.11
+                context.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                self.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                guard let self, self.panelVisibilityToken == token else { return }
+                self.isHidden = true
+            })
+        }
+    }
+
+    private func animateLift(from: CGFloat, to: CGFloat, duration: CFTimeInterval, timing: CAMediaTimingFunctionName) {
+        guard let layer else { return }
+        let animation = CABasicAnimation(keyPath: "transform.translation.y")
+        animation.fromValue = from
+        animation.toValue = to
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(name: timing)
+        layer.add(animation, forKey: "actionsPanel.lift")
+        layer.transform = CATransform3DIdentity
     }
 
     func configure(trackTitle: String?,
                    liked: Bool,
                    shuffle: Bool,
                    repeatMode: RepeatMode,
-                   volume: UInt16) {
+                   volume: UInt16,
+                   activeDeviceName: String? = nil) {
         self.hasTrack = trackTitle != nil && !(trackTitle?.isEmpty ?? true)
         self.headerTitleLabel.stringValue = hasTrack ? (trackTitle ?? "Not Playing") : "Not Playing"
         self.isLiked = liked
@@ -160,6 +229,8 @@ final class ActionsPanelView: NSView {
         if volume > 0 {
             self.lastNonZeroVolume = volume
         }
+        let trimmed = activeDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.activeDeviceName = (trimmed?.isEmpty ?? true) ? nil : trimmed
         refreshRows()
     }
 
@@ -230,6 +301,7 @@ final class ActionsPanelView: NSView {
             symbol: isLiked ? "heart.fill" : "heart",
             title: likeTitle,
             trailingText: nil,
+            shortcutHint: "⌘L",
             showsReturnHint: true,
             hidesIcon: false,
             enabled: hasTrack
@@ -259,7 +331,8 @@ final class ActionsPanelView: NSView {
         rowViews[Command.volume.rawValue].configure(
             symbol: nil,
             title: "Volume",
-            trailingText: nil,
+            trailingText: volumeReadoutText,
+            shortcutHint: "← →",
             showsReturnHint: false,
             hidesIcon: true,
             enabled: true
@@ -267,7 +340,7 @@ final class ActionsPanelView: NSView {
         rowViews[Command.devices.rawValue].configure(
             symbol: "hifispeaker",
             title: "Switch Device…",
-            trailingText: nil,
+            trailingText: activeDeviceName,
             showsReturnHint: false,
             hidesIcon: false,
             enabled: true
@@ -289,12 +362,29 @@ final class ActionsPanelView: NSView {
     var debugSelectedIndex: Int { selectedIndex }
     var debugRowTitles: [String] { rowViews.map(\.debugTitle) }
     var debugRowSymbols: [String?] { rowViews.map(\.debugSymbolName) }
+    var debugRowTrailingTexts: [String] { rowViews.map(\.debugTrailingText) }
+    var debugActiveDeviceName: String? { activeDeviceName }
+    var debugVolumeReadoutText: String { volumeReadoutText }
+    var debugVolumeSlider: MinimalVolumeSlider { volumeSlider }
+    var debugRows: [ActionRowView] { rowViews }
+    var debugIsVisible: Bool { !isHidden }
+
+    func debugPressRow(at index: Int) -> Bool {
+        guard rowViews.indices.contains(index) else { return false }
+        return rowViews[index].accessibilityPerformPress()
+    }
+
+    private var volumeReadoutText: String {
+        if volume == 0 { return "Muted" }
+        return "\(Int(round(Double(volume) / Double(UInt16.max) * 100)))%"
+    }
 
     private func updateVolumeVisuals() {
         let iconName = volume > 0 ? "speaker.wave.2" : "speaker.slash"
         muteButton.setSymbol(iconName, pointSize: 13, weight: .regular, accessibility: volume > 0 ? "Mute" : "Unmute")
         muteButton.normalTint = PicoSpotTheme.primaryInk
         volumeSlider.fraction = Double(volume) / Double(UInt16.max)
+        rowViews[Command.volume.rawValue].updateTrailingText(volumeReadoutText)
     }
 
     private func updateSelectionVisuals() {
@@ -317,7 +407,7 @@ private final class CommandSurface: NSView {
 }
 
 @MainActor
-private final class ActionRowView: NSView {
+final class ActionRowView: NSView {
     var onClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
 
@@ -333,14 +423,23 @@ private final class ActionRowView: NSView {
     private var showsReturnHint = false
     private var isRowEnabled = true
     private var symbolName: String?
+    private var trailingText: String?
+    private var shortcutHint: String?
 
     var debugTitle: String { titleLabel.stringValue }
     var debugSymbolName: String? { symbolName }
+    var debugTrailingText: String { trailingLabel.stringValue }
+    var debugShortcutHint: String? { shortcutHint }
+    var debugEnabled: Bool { isRowEnabled }
+    var debugAccessibilityLabel: String? { accessibilityLabel() }
+    var debugAccessibilityValue: Any? { accessibilityValue() }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 7
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
 
         iconView.frame = NSRect(x: 12, y: 9.5, width: 16, height: 16)
         iconView.imageScaling = .scaleProportionallyDown
@@ -356,7 +455,9 @@ private final class ActionRowView: NSView {
         trailingLabel.font = .systemFont(ofSize: 12, weight: .regular)
         trailingLabel.textColor = PicoSpotTheme.secondaryText
         trailingLabel.alignment = .right
-        trailingLabel.frame = NSRect(x: 174, y: 9.5, width: 52, height: 16)
+        trailingLabel.lineBreakMode = .byTruncatingTail
+        trailingLabel.maximumNumberOfLines = 1
+        trailingLabel.frame = NSRect(x: 180, y: 9.5, width: 46, height: 16)
         addSubview(trailingLabel)
 
         returnView.frame = NSRect(x: 212, y: 11.5, width: 12, height: 12)
@@ -376,12 +477,15 @@ private final class ActionRowView: NSView {
     func configure(symbol: String?,
                    title: String,
                    trailingText: String?,
+                   shortcutHint: String? = nil,
                    showsReturnHint: Bool,
                    hidesIcon: Bool,
                    enabled: Bool) {
         self.showsReturnHint = showsReturnHint
         self.isRowEnabled = enabled
         self.symbolName = hidesIcon ? nil : symbol
+        self.trailingText = trailingText
+        self.shortcutHint = shortcutHint
         iconView.isHidden = hidesIcon
         if let symbol {
             iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
@@ -390,14 +494,42 @@ private final class ActionRowView: NSView {
         }
         titleLabel.stringValue = title
         titleLabel.textColor = enabled ? PicoSpotTheme.primaryInk : PicoSpotTheme.tertiaryText
-        trailingLabel.stringValue = trailingText ?? ""
-        trailingLabel.isHidden = trailingText == nil
+        let displayedTrailing = trailingText ?? shortcutHint
+        trailingLabel.stringValue = displayedTrailing ?? ""
+        trailingLabel.isHidden = displayedTrailing == nil
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        setAccessibilityValue(displayedTrailing)
+        setAccessibilityEnabled(enabled)
+        setAccessibilityHelp(shortcutHint.map { "Shortcut: \($0)" })
+        updateHighlight()
+    }
+
+    func updateTrailingText(_ text: String) {
+        trailingText = text
+        trailingLabel.stringValue = text
+        trailingLabel.isHidden = text.isEmpty
+        setAccessibilityValue(text.isEmpty ? nil : text)
+    }
+
+    func refreshAppearance() {
+        iconView.contentTintColor = isRowEnabled ? PicoSpotTheme.secondaryControlInk : PicoSpotTheme.tertiaryText
+        titleLabel.textColor = isRowEnabled ? PicoSpotTheme.primaryInk : PicoSpotTheme.tertiaryText
+        trailingLabel.textColor = PicoSpotTheme.secondaryText
+        returnView.contentTintColor = PicoSpotTheme.secondaryText
         updateHighlight()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateHighlight()
+        refreshAppearance()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isRowEnabled else { return false }
+        onClick?()
+        return true
     }
 
     private func updateHighlight() {
@@ -406,7 +538,10 @@ private final class ActionRowView: NSView {
                 ? PicoSpotTheme.selectionFill.cgColor
                 : NSColor.clear.cgColor
         }
-        returnView.isHidden = !(showsReturnHint && isSelectedRow && isRowEnabled)
+        let showReturn = showsReturnHint && isSelectedRow && isRowEnabled
+        returnView.isHidden = !showReturn
+        let trailingWidth: CGFloat = showReturn ? 28 : 46
+        trailingLabel.frame = NSRect(x: 180, y: 9.5, width: trailingWidth, height: 16)
     }
 
     override func updateTrackingAreas() {
@@ -439,13 +574,42 @@ private final class ActionRowView: NSView {
 
 /// Minimal continuous horizontal volume slider matching the Actions panel study.
 @MainActor
-private final class MinimalVolumeSlider: NSView {
+final class MinimalVolumeSlider: NSView {
     var onChange: ((Double) -> Void)?
     var fraction: Double = 0.65 {
-        didSet { needsDisplay = true }
+        didSet {
+            needsDisplay = true
+            if window != nil {
+                NSAccessibility.post(element: self, notification: .valueChanged)
+            }
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.slider)
+        setAccessibilityLabel("Volume")
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
     override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        needsDisplay = true
+        return accepted || acceptsFirstResponder
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        needsDisplay = true
+        return resigned
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let trackY = bounds.midY - 1.5
@@ -461,6 +625,13 @@ private final class MinimalVolumeSlider: NSView {
 
         let knobX = trackX + trackWidth * clamped - 4
         NSBezierPath(ovalIn: NSRect(x: knobX, y: bounds.midY - 4, width: 8, height: 8)).fill()
+
+        if window?.firstResponder === self {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: 4, yRadius: 4)
+            PicoSpotTheme.primaryInk.withAlphaComponent(0.78).setStroke()
+            ring.lineWidth = 1.25
+            ring.stroke()
+        }
     }
 
     private func update(from event: NSEvent) {
@@ -471,7 +642,41 @@ private final class MinimalVolumeSlider: NSView {
         onChange?(next)
     }
 
+    private func adjust(by delta: Double) {
+        let next = max(0.0, min(1.0, fraction + delta))
+        guard next != fraction else { return }
+        fraction = next
+        onChange?(next)
+    }
+
+    override func accessibilityValue() -> Any? {
+        let clamped = max(0.0, min(1.0, fraction))
+        return "\(Int(round(clamped * 100)))%"
+    }
+
+    override func accessibilityPerformIncrement() -> Bool {
+        adjust(by: 0.05)
+        return true
+    }
+
+    override func accessibilityPerformDecrement() -> Bool {
+        adjust(by: -0.05)
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 123: // Left arrow
+            adjust(by: -0.05)
+        case 124: // Right arrow
+            adjust(by: 0.05)
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
         update(from: event)
     }
 
