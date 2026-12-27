@@ -290,7 +290,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
             return (resp, Data("{\"items\":[],\"next\":null}".utf8))
         }
 
-        #expect(vc.debugLibraryDestination == .playlists)
+        #expect(vc.debugLibraryDestination == .home)
         vc.debugSetSearchText("daft")
         #expect(vc.debugIsSearching)
         #expect(vc.debugStatusText == "Searching…")
@@ -299,7 +299,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         // Clearing search exits search mode and restores the previous library destination.
         vc.debugSetSearchText("")
         #expect(!vc.debugIsSearching)
-        #expect(vc.debugLibraryDestination == .playlists)
+        #expect(vc.debugLibraryDestination == .home)
     }
 
     @Test func commandKActionsAndProgressiveEscapeUnwinding() throws {
@@ -656,9 +656,17 @@ private final class PopoverTestCounter: @unchecked Sendable {
             session.invalidateAndCancel()
             PopoverMockURLProtocol.reset()
         }
-        for (index, destination) in [PopoverViewController.LibraryDestination.playlists, .liked, .queue, .recentlyPlayed].enumerated() {
+        let shortcuts: [(keyCode: UInt16, destination: PopoverViewController.LibraryDestination)] = [
+            (18, .home),
+            (19, .playlists),
+            (20, .liked),
+            (21, .queue),
+            (23, .recentlyPlayed),
+        ]
+        for (index, entry) in shortcuts.enumerated() {
+            let destination = entry.destination
             vc.handlePopoverWillShow()
-            let event = try makeKeyEvent(keyCode: UInt16(18 + index), modifiers: .command, characters: String(index + 1))
+            let event = try makeKeyEvent(keyCode: entry.keyCode, modifiers: .command, characters: String(index + 1))
             #expect(vc.debugHandleKeyDown(event) == nil)
             #expect(vc.debugLibraryDestination == destination)
             if destination == .liked {
@@ -1163,6 +1171,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         }
 
         vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .playlists)
         try await waitUntil { vc.debugRowCount == 30 }
         vc.switchLibrary(to: .liked)
         try await waitUntil { vc.debugRowCount == 30 }
@@ -1214,7 +1223,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(vc.debugLibraryDestination == .liked)
         #expect(vc.debugRowCount == 1)
         vc.clearLibraryCache()
-        #expect(vc.debugLibraryDestination == .playlists)
+        #expect(vc.debugLibraryDestination == .home)
     }
 
     @Test func closingPopoverDuringSearchPreservesPlaylistDetail() async throws {
@@ -1239,7 +1248,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
 
         vc.handlePopoverWillShow()
         #expect(vc.debugIsInPlaylistDetail)
-        #expect(vc.debugLibraryDestination == .playlists)
+        #expect(vc.debugLibraryDestination == .home)
         try await waitUntil { vc.debugRowCount == 2 }
         #expect(!vc.debugIsSearching)
         #expect(vc.debugSearchFieldText.isEmpty)
@@ -1345,7 +1354,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
             PopoverMockURLProtocol.reset()
         }
         let menu = vc.debugLibraryMenu()
-        #expect(menu.items.map(\.title) == ["Playlists", "Liked Songs", "Up Next", "Recently Played"])
+        #expect(menu.items.map(\.title) == ["Home", "Playlists", "Liked Songs", "Up Next", "Recently Played"])
         for (index, item) in menu.items.enumerated() {
             #expect(item.keyEquivalent == String(index + 1))
             #expect(item.keyEquivalentModifierMask.contains(.command))
@@ -1413,7 +1422,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         vc.clearLibraryCache()
         #expect(vc.debugKnownSavedTrackURIs.isEmpty)
         #expect(vc.debugKnownUnsavedTrackURIs.isEmpty)
-        #expect(vc.debugLibraryDestination == .playlists)
+        #expect(vc.debugLibraryDestination == .home)
     }
 
     @Test func failedLikeActionOnNonCurrentTrackRollsBackOptimisticState() async throws {
@@ -1875,7 +1884,9 @@ private final class PopoverTestCounter: @unchecked Sendable {
         ))
         vc.debugClickNowPlayingArtist()
         try await waitUntil {
-            vc.debugIsSearching && vc.debugRowCount == 2 && vc.debugSearchFieldText == "Artist One"
+            vc.debugIsSearching && vc.debugRowCount == 2
+                && vc.debugSearchFieldText == "Artist One"
+                && vc.debugRowTitleText(at: 1) == "Artist One"
         }
         #expect(!vc.debugIsInArtistDetail)
         #expect(vc.debugSelectedRow == 1)
@@ -2230,6 +2241,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
             PopoverMockURLProtocol.reset()
         }
 
+        vc.switchLibrary(to: .playlists)
         try await waitUntil { vc.debugRowCount == 1 }
         vc.debugLoadMoreForCurrentViewIfNeeded(row: 0)
         try await waitUntil { vc.debugRowCount == 2 }
@@ -2569,6 +2581,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
             session.invalidateAndCancel()
             PopoverMockURLProtocol.reset()
         }
+        vc.switchLibrary(to: .playlists)
         try await waitUntil { vc.debugRowCount == 1 }
         vc.showError("Failed")
         vc.debugLoadMoreForCurrentViewIfNeeded(row: 0)
@@ -3199,5 +3212,146 @@ private final class PopoverTestCounter: @unchecked Sendable {
         vc.setVolume(0)
         #expect(dock.debugIsMuted)
         #expect(panel.debugVolumeReadoutText == "Muted")
+    }
+
+    @Test func homeDefaultViewShowsJumpBackInAlbumsAndDeduplicatedRecentTracksWithSingleAPICall() async throws {
+        let historyJSON = """
+        {
+          "items": [
+            {"track":{"id":"t1","uri":"spotify:track:t1","name":"Track One","duration_ms":1000,"artists":[{"name":"A1"}],"album":{"id":"alb1","uri":"spotify:album:alb1","name":"Album One"}}},
+            {"track":{"id":"t2","uri":"spotify:track:t2","name":"Track Two","duration_ms":2000,"artists":[{"name":"A1"}],"album":{"id":"alb1","uri":"spotify:album:alb1","name":"Album One"}}},
+            {"track":{"id":"t1","uri":"spotify:track:t1","name":"Track One","duration_ms":1000,"artists":[{"name":"A1"}],"album":{"id":"alb1","uri":"spotify:album:alb1","name":"Album One"}}},
+            {"track":{"id":"t3","uri":"spotify:track:t3","name":"Track Three","duration_ms":3000,"artists":[{"name":"A2"}],"album":{"id":"alb2","uri":"spotify:album:alb2","name":"Album Two"}}},
+            {"track":{"id":"t4","uri":"spotify:track:t4","name":"Track Four","duration_ms":4000,"artists":[{"name":"A3"}],"album":{"id":"alb3","uri":"spotify:album:alb3","name":"Album Three"}}},
+            {"track":{"id":"t5","uri":"spotify:track:t5","name":"Track Five","duration_ms":5000,"artists":[{"name":"A4"}],"album":{"id":"alb4","uri":"spotify:album:alb4","name":"Album Four"}}},
+            {"track":{"id":"t6","uri":"spotify:track:t6","name":"Track Six","duration_ms":6000,"artists":[{"name":"A5"}],"album":{"id":"alb5","uri":"spotify:album:alb5","name":"Album Five"}}}
+          ]
+        }
+        """
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/me/player/recently-played" {
+                return (response, Data(historyJSON.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+
+        var playedURIs: [String]?
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { _, _, uris, _ in playedURIs = uris }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        #expect(vc.debugLibraryDestination == .home)
+        vc.handlePopoverWillShow()
+        // Header("Jump Back In") + Liked Songs + 4 albums + Header("Recently Played") + 6 deduped tracks = 13 rows.
+        try await waitUntil { vc.debugRowCount == 13 }
+
+        // No playlist contexts in history -> zero /v1/me/playlists calls.
+        let playlistCalls = PopoverMockURLProtocol.requests.filter { $0.url?.path == "/v1/me/playlists" }
+        #expect(playlistCalls.isEmpty)
+
+        // Row 1 is Liked Songs quick-pick; rows 2..5 are top 4 unique albums.
+        #expect(vc.debugRowTitleText(at: 1) == "Liked Songs")
+        #expect(vc.debugMenu(for: 1).items.map(\.title) == ["Open Liked Songs"])
+        #expect(vc.debugRowTitleText(at: 2) == "Album One")
+        #expect(vc.debugRowTitleText(at: 3) == "Album Two")
+        #expect(vc.debugRowTitleText(at: 4) == "Album Three")
+        #expect(vc.debugRowTitleText(at: 5) == "Album Four")
+
+        // Deduplicated recent tracks start at row 7 (after Recently Played header at row 6).
+        #expect(vc.debugRowTrackURIs() == [
+            "spotify:track:t1", "spotify:track:t2", "spotify:track:t3",
+            "spotify:track:t4", "spotify:track:t5", "spotify:track:t6",
+        ])
+
+        // Playing the second track passes continuation URIs from Home's recent tracks.
+        let down = try makeKeyEvent(keyCode: 125)
+        let enter = try makeKeyEvent(keyCode: 36)
+        // Selected starts at row 1 (Liked Songs). Move down to row 8 (Track Two):
+        // row 1 -> 2 -> 3 -> 4 -> 5 -> 7 -> 8 (6 presses).
+        for _ in 0..<6 { _ = vc.debugHandleKeyDown(down) }
+        #expect(vc.debugSelectedRow == 8)
+        _ = vc.debugHandleKeyDown(enter)
+        #expect(playedURIs == [
+            "spotify:track:t2", "spotify:track:t3", "spotify:track:t4",
+            "spotify:track:t5", "spotify:track:t6",
+        ])
+
+        // Activating Liked Songs row switches to .liked.
+        vc.switchLibrary(to: .home)
+        try await waitUntil { vc.debugRowCount == 13 }
+        #expect(vc.debugSelectedRow == 1)
+        _ = vc.debugHandleKeyDown(enter)
+        #expect(vc.debugLibraryDestination == .liked)
+    }
+
+    @Test func homeIncludesRecentPlaylistContextAndClearsOnClose() async throws {
+        let historyJSON = """
+        {
+          "items": [
+            {
+              "track":{"id":"t1","uri":"spotify:track:t1","name":"Track One","duration_ms":1000,"album":{"id":"alb1","uri":"spotify:album:alb1","name":"Album One"}},
+              "context":{"type":"playlist","uri":"spotify:playlist:p1"}
+            }
+          ]
+        }
+        """
+        let playlistsJSON = """
+        {"items":[{"id":"p1","uri":"spotify:playlist:p1","name":"Roadtrip","tracks":{"total":12}}],"next":null}
+        """
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/me/player/recently-played":
+                return (response, Data(historyJSON.utf8))
+            case "/v1/me/playlists":
+                return (response, Data(playlistsJSON.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.handlePopoverWillShow()
+        // Header("Jump Back In") + Liked Songs + Roadtrip playlist + Header("Recently Played") + Track One = 5 rows.
+        try await waitUntil { vc.debugRowCount == 5 }
+        #expect(vc.debugRowTitleText(at: 1) == "Liked Songs")
+        #expect(vc.debugRowTitleText(at: 2) == "Roadtrip")
+        #expect(vc.debugRowTitleText(at: 4) == "Track One")
+
+        vc.handlePopoverClosed()
+        #expect(vc.debugRowCount == 0)
+        #expect(vc.debugLibraryDestination == .home)
+    }
+
+    @Test func homeShowsScopeHintOn403() async throws {
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let status = url.path == "/v1/me/player/recently-played" ? 403 : 200
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.handlePopoverWillShow()
+        try await waitUntil { vc.debugBannerText == "Sign in again to allow access to Home." }
+        #expect(!vc.debugBannerIsError)
     }
 }

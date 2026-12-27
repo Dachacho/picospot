@@ -74,6 +74,7 @@ final class TrackRowView: NSTableCellView {
     enum Style {
         case track(durationMs: Int, accent: NSColor?, isPlaying: Bool)
         case playlist(trackCount: Int?)
+        case likedSongs
         case album
         case artist
         case back
@@ -181,6 +182,10 @@ final class TrackRowView: NSTableCellView {
             kind = "Playlist"
             symbol = "music.note.list"
             subtitleLabel.stringValue = count.map { $0 == 1 ? "1 track" : "\($0) tracks" } ?? "Playlist"
+            chevron.isHidden = false
+        case .likedSongs:
+            kind = "Liked Songs"
+            symbol = "heart.fill"
             chevron.isHidden = false
         case .artist:
             kind = "Artist"

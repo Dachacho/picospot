@@ -27,6 +27,7 @@ final class PopoverViewController: NSViewController {
     enum BannerStyle { case info, error }
 
     enum LibraryDestination: String, CaseIterable {
+        case home = "Home"
         case playlists = "Playlists"
         case liked = "Liked Songs"
         case queue = "Up Next"
@@ -38,6 +39,7 @@ final class PopoverViewController: NSViewController {
     private enum Row {
         case header(String)
         case back(String)
+        case likedSongs
         case track(SpotifyTrack, contextURI: String?)
         case album(SpotifyAlbum)
         case artist(SpotifyArtist)
@@ -100,6 +102,9 @@ final class PopoverViewController: NSViewController {
     private var returnSearch: (query: String, rows: [Row], selection: Int)?
     private var snapshot: [SpotifyTrack]?
     private var snapshotTask: Task<Void, Never>?
+    private var homeRows: [Row]?
+    private var homeTracks: [SpotifyTrack] = []
+    private var homeTask: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
     private var likedRevision = 0
 
@@ -164,7 +169,7 @@ final class PopoverViewController: NSViewController {
     private weak var previousFirstResponder: NSResponder?
 
     // Data state
-    private var libraryDestination: LibraryDestination = .playlists
+    private var libraryDestination: LibraryDestination = .home
     private var isSearching = false
     private var rows: [Row] = [] {
         didSet { updatePrimaryAction() }
@@ -835,6 +840,12 @@ final class PopoverViewController: NSViewController {
             }
         } else {
             switch libraryDestination {
+            case .home:
+                if homeTask != nil {
+                    text = "Loading…"
+                } else {
+                    text = ""
+                }
             case .queue, .recentlyPlayed:
                 if snapshotTask != nil {
                     text = "Loading…"
@@ -988,6 +999,13 @@ final class PopoverViewController: NSViewController {
         snapshot = nil
     }
 
+    private func clearHome() {
+        homeTask?.cancel()
+        homeTask = nil
+        homeRows = nil
+        homeTracks = []
+    }
+
     private func clearAlbum() {
         albumTask?.cancel()
         albumTask = nil
@@ -1008,6 +1026,7 @@ final class PopoverViewController: NSViewController {
     func switchLibrary(to destination: LibraryDestination) {
         setActionsOpen(false)
         clearSnapshot()
+        clearHome()
         clearAlbum()
         clearArtist()
         cancelArtistLookup()
@@ -1047,6 +1066,7 @@ final class PopoverViewController: NSViewController {
 
     private func resetBrowsingTasks(keepLocation: Bool) {
         clearSnapshot()
+        clearHome()
         cancelArtistLookup()
         deviceMenuTask?.cancel()
         deviceMenuTask = nil
@@ -1062,7 +1082,7 @@ final class PopoverViewController: NSViewController {
             playlistDetail?.loading = false
             returnSearch = nil
         } else {
-            libraryDestination = .playlists
+            libraryDestination = .home
             libraryButton.titleText = libraryDestination.title
             playlistDetail = nil
             clearAlbum()
@@ -1363,6 +1383,11 @@ final class PopoverViewController: NSViewController {
             if !detail.loaded { loadMorePlaylistTracks() }
         } else {
             switch libraryDestination {
+            case .home:
+                rows = homeRows ?? []
+                tableView.reloadData()
+                selectedFirstIfNeeded()
+                if homeRows == nil, homeTask == nil { loadHome() }
             case .queue, .recentlyPlayed:
                 rows = trackRows(snapshot ?? [])
                 tableView.reloadData()
@@ -1402,6 +1427,104 @@ final class PopoverViewController: NSViewController {
             built.append(contentsOf: detail.albums.map { .album($0) })
         }
         return built
+    }
+
+    private func loadHome() {
+        homeTask = Task { [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            do {
+                let history = try await self.api.recentlyPlayed(limit: 50, before: nil)
+                guard !Task.isCancelled else { return }
+                let hasPlaylistContext = history.itemList.contains {
+                    $0.context?.type == "playlist" && !($0.context?.uri?.isEmpty ?? true)
+                }
+                let availablePlaylists: [SpotifyPlaylist]
+                if hasPlaylistContext {
+                    if self.playlistsLoaded {
+                        availablePlaylists = self.playlists
+                    } else {
+                        availablePlaylists = (try? await self.api.playlists(offset: 0).itemList) ?? []
+                    }
+                } else {
+                    availablePlaylists = []
+                }
+                guard !Task.isCancelled else { return }
+                self.homeTask = nil
+                guard self.playlistDetail == nil, self.libraryDestination == .home,
+                      !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
+                let feed = Self.buildHomeFeed(from: history.itemList, playlists: availablePlaylists)
+                self.homeRows = feed.rows
+                self.homeTracks = feed.tracks
+                self.showError("")
+                self.refreshCurrentView()
+            } catch is CancellationError {
+                guard self.libraryDestination == .home else { return }
+                self.homeTask = nil
+                self.updateStatusLabel()
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.homeTask = nil
+                guard self.playlistDetail == nil, self.libraryDestination == .home,
+                      !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
+                self.updateStatusLabel()
+                let retry: () -> Void = { [weak self] in self?.switchLibrary(to: .home) }
+                if case SpotifyAPIError.httpError(403, _) = error {
+                    self.showInfo("Sign in again to allow access to Home.", actionTitle: "Retry", action: retry)
+                } else {
+                    self.showError(ErrorPresenter.present(error).message, actionTitle: "Retry", action: retry)
+                }
+            }
+        }
+        updateStatusLabel()
+    }
+
+    private static func buildHomeFeed(
+        from history: [SpotifyPlayHistoryItem],
+        playlists: [SpotifyPlaylist],
+        maxJumpBackIn: Int = 4,
+        maxRecentTracks: Int = 20
+    ) -> (rows: [Row], tracks: [SpotifyTrack]) {
+        var jumpBackIn: [Row] = [.likedSongs]
+        let playlistsByURI = Dictionary(
+            playlists.map { ($0.spotifyURI, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var seenCollections = Set<String>()
+        var seenTrackURIs = Set<String>()
+        var recentTracks: [SpotifyTrack] = []
+
+        for item in history {
+            if jumpBackIn.count < 1 + maxJumpBackIn {
+                if item.context?.type == "playlist",
+                   let uri = item.context?.uri,
+                   let playlist = playlistsByURI[uri] {
+                    if seenCollections.insert(uri).inserted {
+                        jumpBackIn.append(.playlist(playlist))
+                    }
+                } else if let album = item.track?.album,
+                          hasIdentity(id: album.id, uri: album.spotifyURI),
+                          !album.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let key = album.spotifyURI ?? album.id ?? album.name
+                    if seenCollections.insert(key).inserted {
+                        jumpBackIn.append(.album(album))
+                    }
+                }
+            }
+
+            if recentTracks.count < maxRecentTracks,
+               let track = item.track,
+               !track.uri.isEmpty,
+               seenTrackURIs.insert(track.uri).inserted {
+                recentTracks.append(track)
+            }
+        }
+
+        var built: [Row] = [.header("Jump Back In")] + jumpBackIn
+        if !recentTracks.isEmpty {
+            built.append(.header("Recently Played"))
+            built.append(contentsOf: recentTracks.map { .track($0, contextURI: nil) })
+        }
+        return (built, recentTracks)
     }
 
     private func loadSnapshot() {
@@ -1639,7 +1762,7 @@ final class PopoverViewController: NSViewController {
             return
         }
         switch libraryDestination {
-        case .queue, .recentlyPlayed:
+        case .home, .queue, .recentlyPlayed:
             break
         case .playlists:
             loadPlaylists(reset: false)
@@ -2354,6 +2477,8 @@ final class PopoverViewController: NSViewController {
             tracks = detail.tracks
         } else {
             switch libraryDestination {
+            case .home:
+                tracks = homeTracks
             case .liked:
                 tracks = likedTracks
             case .queue, .recentlyPlayed:
@@ -2372,6 +2497,8 @@ final class PopoverViewController: NSViewController {
             break
         case .back:
             exitDetail()
+        case .likedSongs:
+            switchLibrary(to: .liked)
         case .track:
             playRow(row)
         case .album(let album):
@@ -2680,10 +2807,11 @@ final class PopoverViewController: NSViewController {
                 setActionsOpen(false)
                 focusSearch()
             case "l": actions.onToggleLike()
-            case "1": switchLibrary(to: .playlists)
-            case "2": switchLibrary(to: .liked)
-            case "3": switchLibrary(to: .queue)
-            case "4": switchLibrary(to: .recentlyPlayed)
+            case "1": switchLibrary(to: .home)
+            case "2": switchLibrary(to: .playlists)
+            case "3": switchLibrary(to: .liked)
+            case "4": switchLibrary(to: .queue)
+            case "5": switchLibrary(to: .recentlyPlayed)
             case ".": actions.onPlayPause()
             case "[": actions.onPrevious()
             case "]": actions.onNext()
@@ -2832,6 +2960,9 @@ extension PopoverViewController: NSMenuDelegate {
             add("View Artist") { $0.enterArtist(artist) }
             if let uri = artist.spotifyURI { add("Play Artist") { $0.actions.onPlayContext(uri) } }
             url = artist.spotifyWebURL
+        case .likedSongs:
+            add("Open Liked Songs") { $0.switchLibrary(to: .liked) }
+            url = nil
         case .header, .back:
             return
         }
@@ -2940,6 +3071,8 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
 
         case .back(let title):
             return makeRowView(title: title, style: .back)
+        case .likedSongs:
+            return makeRowView(title: "Liked Songs", subtitle: "Your library", style: .likedSongs)
         case .track(let track, _):
             return makeRowView(
                 title: track.name,
@@ -2987,7 +3120,7 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
         }
         switch rows[index] {
         case .track: nowPlaying.setPrimaryAction("Play")
-        case .artist, .playlist, .album: nowPlaying.setPrimaryAction("Open")
+        case .artist, .playlist, .album, .likedSongs: nowPlaying.setPrimaryAction("Open")
         case .back, .header: nowPlaying.setPrimaryAction(nil)
         }
     }
@@ -3017,7 +3150,7 @@ private final class SurfaceTintView: NSView {
 @MainActor
 private final class LibrarySelectorButton: NSView {
     var onClick: (() -> Void)?
-    var titleText: String = "Playlists" {
+    var titleText: String = "Home" {
         didSet {
             label.stringValue = titleText
             setAccessibilityValue(titleText)
@@ -3025,7 +3158,7 @@ private final class LibrarySelectorButton: NSView {
         }
     }
 
-    private let label = NSTextField(labelWithString: "Playlists")
+    private let label = NSTextField(labelWithString: "Home")
     private let chevron = NSImageView()
     private var trackingAreaRef: NSTrackingArea?
 
