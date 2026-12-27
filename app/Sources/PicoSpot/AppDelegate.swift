@@ -467,6 +467,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             repeatMode = newRepeat
             popoverVC.setShuffleRepeat(shuffle: newShuffle, repeatMode: newRepeat)
 
+        case .deviceChanged:
+            break
+
         case .error(let code, let message):
             statusBar.setEngineStatus(soloistFound ? "Engine Error" : "Soloist Missing")
             fputs("[PicoSpot] engine error (\(code)): \(message)\n", stderr)

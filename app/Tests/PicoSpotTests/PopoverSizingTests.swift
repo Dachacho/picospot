@@ -88,4 +88,56 @@ extension PopoverSizingTests {
         #expect(!secure.isEnabled)
         #expect(!submit.isEnabled)
     }
+
+    @Test func onboardingGuidanceAndControlsFitWithinGeometryWithoutOverlap() throws {
+        let suite = "PicoSpotTests.PopoverSizing.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let setup = OnboardingViewController(defaults: defaults)
+        let view = setup.view
+        #expect(view.frame.size == NSSize(width: 340, height: 480))
+
+        // PKCE/loopback guidance must fit on-screen and point at 127.0.0.1, never localhost.
+        let subtitle = try #require(view.subviews.compactMap { $0 as? NSTextField }.first {
+            $0.stringValue.contains("127.0.0.1")
+        })
+        #expect(subtitle.stringValue.contains("PKCE"))
+        #expect(subtitle.stringValue.contains("Client Secret"))
+        #expect(!subtitle.stringValue.lowercased().contains("localhost"))
+        let subtitleSize = try #require(subtitle.cell).cellSize(
+            forBounds: NSRect(x: 0, y: 0, width: subtitle.bounds.width, height: 500)
+        )
+        #expect(subtitleSize.width <= subtitle.bounds.width)
+        #expect(subtitleSize.height <= subtitle.bounds.height)
+
+        // Every visible top-level control stays inside 340 × 480 with no frame overlap.
+        let visible = view.subviews.filter { !$0.isHidden }
+        for subview in visible {
+            #expect(subview.frame.minX >= 0)
+            #expect(subview.frame.minY >= 0)
+            #expect(subview.frame.maxX <= 340)
+            #expect(subview.frame.maxY <= 480)
+        }
+        for i in visible.indices {
+            for j in visible.indices where j > i {
+                #expect(!visible[i].frame.intersects(visible[j].frame),
+                        "\(visible[i]) overlaps \(visible[j])")
+            }
+        }
+
+        // "Copied ✓" must fit the fixed-width copy button inside the redirect box.
+        let copyButton = try #require(view.descendant(NSButton.self) { $0.title == "Copy" })
+        let redirectBox = try #require(copyButton.superview)
+        #expect(copyButton.frame.maxX <= redirectBox.bounds.width)
+        #expect(copyButton.frame.maxY <= redirectBox.bounds.height)
+        copyButton.title = "Copied ✓"
+        let copySize = try #require(copyButton.cell).cellSize(
+            forBounds: NSRect(x: 0, y: 0, width: 200, height: 20)
+        )
+        #expect(copySize.width <= copyButton.bounds.width)
+        let redirectLabel = try #require(redirectBox.subviews.compactMap { $0 as? NSTextField }.first)
+        #expect(redirectLabel.frame.maxX <= copyButton.frame.minX)
+    }
 }

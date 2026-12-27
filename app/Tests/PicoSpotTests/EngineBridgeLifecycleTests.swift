@@ -318,4 +318,45 @@ import Testing
         #expect(buffer.takeRemainder() == "tail")
         #expect(buffer.takeRemainder() == nil)
     }
+
+    @Test func deviceChangedEventParsesActiveStateAndDeviceNames() {
+        var lastURI: String?
+        var lastDuration: UInt32 = 0
+        var lastShuffle = false
+        var lastRepeat: RepeatMode = .off
+
+        func parse(_ text: String) -> [EngineEvent] {
+            SoloistProtocol.parseEvents(
+                from: text,
+                lastTrackURI: &lastURI,
+                lastDurationMs: &lastDuration,
+                lastShuffle: &lastShuffle,
+                lastRepeatMode: &lastRepeat
+            )
+        }
+
+        #expect(parse(#"{"type":"device_changed","is_active":true,"device_name":"Kitchen Speaker"}"#)
+            == [.deviceChanged(deviceName: "Kitchen Speaker", isActive: true)])
+        #expect(parse(#"{"type":"device_changed","is_active":false,"active_device_name":"Phone"}"#)
+            == [.deviceChanged(deviceName: "Phone", isActive: false)])
+        #expect(parse(#"{"type":"device_changed","is_active":true,"device":{"name":"PicoSpot"}}"#)
+            == [.deviceChanged(deviceName: "PicoSpot", isActive: true)])
+        #expect(parse(#"{"type":"device_changed","device_name":"No Flag"}"#)
+            == [.deviceChanged(deviceName: "No Flag", isActive: false)])
+        #expect(parse(#"{"type":"device_changed","is_active":"yes"}"#)
+            == [.deviceChanged(deviceName: nil, isActive: false)])
+
+        // `is_active` on playback snapshots also surfaces a deviceChanged event.
+        let stateEvents = parse(#"{"type":"playback_state","status":"playing","is_active":true,"device_name":"MacBook"}"#)
+        #expect(stateEvents.contains(.playbackState(.playing, positionMs: nil, durationMs: 0)))
+        #expect(stateEvents.contains(.deviceChanged(deviceName: "MacBook", isActive: true)))
+
+        let changedEvents = parse(#"{"type":"playback_changed","status":"paused","is_active":false,"active_device_name":"iPhone"}"#)
+        #expect(changedEvents.contains(.playbackState(.paused, positionMs: nil, durationMs: 0)))
+        #expect(changedEvents.contains(.deviceChanged(deviceName: "iPhone", isActive: false)))
+
+        // Without a Bool `is_active`, snapshots do not emit deviceChanged.
+        let plainSnapshot = parse(#"{"type":"playback_state","status":"playing","is_active":"yes"}"#)
+        #expect(plainSnapshot == [.playbackState(.playing, positionMs: nil, durationMs: 0)])
+    }
 }
