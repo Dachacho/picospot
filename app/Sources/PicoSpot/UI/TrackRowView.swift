@@ -16,8 +16,8 @@ final class LibraryTableRowView: NSTableRowView {
         let path = highlight
         PicoSpotTheme.selectionFill.setFill()
         path.fill()
-        PicoSpotTheme.innerRim.setStroke()
-        path.lineWidth = 0.5
+        PicoSpotTheme.selectionBorder.setStroke()
+        path.lineWidth = PicoSpotTheme.isHighContrast ? 1.5 : 0.5
         path.stroke()
     }
 
@@ -49,15 +49,18 @@ final class LibraryTableRowView: NSTableRowView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if isHovered {
-            isHovered = false
-            needsDisplay = true
-        }
+        clearHover()
+    }
+
+    func clearHover() {
+        guard isHovered else { return }
+        isHovered = false
+        needsDisplay = true
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        isHovered = false
+        clearHover()
         isSelectableRow = true
     }
 }
@@ -115,7 +118,7 @@ final class TrackRowView: NSTableCellView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateCoverColors()
+        refreshAccessibilityAppearance()
     }
 
     private func updateCoverColors() {
@@ -123,6 +126,18 @@ final class TrackRowView: NSTableCellView {
             cover.layer?.backgroundColor = PicoSpotTheme.coverPlaceholderFill.cgColor
             cover.layer?.borderColor = PicoSpotTheme.coverInnerEdge.cgColor
         }
+    }
+
+    /// Re-resolves layer and dynamic text colors after display options change live.
+    func refreshAccessibilityAppearance() {
+        updateCoverColors()
+        subtitleLabel.textColor = PicoSpotTheme.secondaryText
+        durationLabel.textColor = PicoSpotTheme.tertiaryText
+        chevron.contentTintColor = PicoSpotTheme.tertiaryText
+        if !isBack, cover.imageScaling == .scaleNone {
+            cover.contentTintColor = PicoSpotTheme.tertiaryText
+        }
+        needsDisplay = true
     }
 
     override func layout() {
@@ -147,9 +162,11 @@ final class TrackRowView: NSTableCellView {
         subtitleLabel.stringValue = subtitle
         var symbol = "music.note"
         var state = ""
+        var kind = "Song"
         cover.layer?.cornerRadius = 5
         switch style {
         case let .track(durationMs, accent, isPlaying):
+            kind = "Song"
             if let accent {
                 titleLabel.font = .systemFont(ofSize: 13.25, weight: .medium)
                 playingBars.isHidden = false
@@ -161,33 +178,38 @@ final class TrackRowView: NSTableCellView {
                 durationLabel.isHidden = false
             }
         case .playlist(let count):
+            kind = "Playlist"
             symbol = "music.note.list"
             subtitleLabel.stringValue = count.map { $0 == 1 ? "1 track" : "\($0) tracks" } ?? "Playlist"
             chevron.isHidden = false
         case .artist:
+            kind = "Artist"
             symbol = "person.fill"
             cover.layer?.cornerRadius = 16
             chevron.isHidden = false
         case .album:
+            kind = "Album"
             symbol = "opticaldisc"
             chevron.isHidden = false
         case .back:
+            kind = "Back"
             isBack = true
             cover.isHidden = true
             chevron.isHidden = false
             titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
             titleLabel.textColor = PicoSpotTheme.secondaryText
-            state = "Back"
         }
         if !chevron.isHidden {
             chevron.image = NSImage(systemSymbolName: isBack ? "chevron.left" : "chevron.right", accessibilityDescription: nil)?
                 .withSymbolConfiguration(.init(pointSize: 10, weight: .medium))
         }
         subtitleLabel.isHidden = subtitleLabel.stringValue.isEmpty
+        let tooltip = [title, subtitleLabel.stringValue]
+            .filter { !$0.isEmpty }.joined(separator: ", ")
+        toolTip = tooltip
         let description = [title, subtitleLabel.stringValue, durationLabel.stringValue, state]
             .filter { !$0.isEmpty }.joined(separator: ", ")
-        toolTip = description
-        setAccessibilityLabel(description)
+        setAccessibilityLabel(description.isEmpty ? kind : "\(kind), \(description)")
         needsLayout = true
 
         guard !isBack else { return }

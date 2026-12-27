@@ -20,19 +20,43 @@ enum PicoSpotTheme {
         }
     }
 
-    private static func isHighContrast() -> Bool {
+    static var isReduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    static var isHighContrast: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
     }
 
-    private static func isReduceTransparency() -> Bool {
+    static var isReduceTransparency: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    }
+
+    static var shouldDifferentiateWithoutColor: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldDifferentiateWithoutColor
+    }
+
+    static func motionDuration(_ seconds: TimeInterval, reduceMotion: Bool = isReduceMotion) -> TimeInterval {
+        reduceMotion ? 0 : seconds
+    }
+
+    static var microMotionDuration: TimeInterval {
+        motionDuration(0.10)
+    }
+
+    static var surfaceInDuration: TimeInterval {
+        motionDuration(0.18)
+    }
+
+    static var surfaceOutDuration: TimeInterval {
+        motionDuration(0.12)
     }
 
     /// Smoked-glass popover surface tint (falls back to solid with Reduce Transparency).
     static var surfaceTint: NSColor {
         dynamic(
-            dark: { srgb(0x121212, alpha: isReduceTransparency() ? 1.0 : 0.94) },
-            light: { srgb(0xF8F8FA, alpha: isReduceTransparency() ? 1.0 : 0.95) }
+            dark: { srgb(0x121212, alpha: isReduceTransparency ? 1.0 : 0.94) },
+            light: { srgb(0xF8F8FA, alpha: isReduceTransparency ? 1.0 : 0.95) }
         )
     }
 
@@ -47,9 +71,31 @@ enum PicoSpotTheme {
     /// Crisp 1-pixel inner highlight rim around the popover.
     static var innerRim: NSColor {
         dynamic(
-            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast() ? 0.22 : 0.09) },
-            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast() ? 0.18 : 0.08) }
+            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast ? 0.22 : 0.09) },
+            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast ? 0.18 : 0.08) }
         )
+    }
+
+    /// Neutral ≥3:1 selection outline under Increase Contrast; subtle inner rim otherwise.
+    static var selectionBorder: NSColor {
+        dynamic(
+            dark: {
+                NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast ? 0.55 : 0.09)
+            },
+            light: {
+                NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast ? 0.50 : 0.08)
+            }
+        )
+    }
+
+    /// Visible keyboard focus ring; switches to a neutral stroke under Increase Contrast.
+    static var focusRingColor: NSColor {
+        isHighContrast
+            ? dynamic(
+                dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.95) },
+                light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.95) }
+            )
+            : NSColor.controlAccentColor
     }
 
     static var primaryInk: NSColor {
@@ -62,23 +108,31 @@ enum PicoSpotTheme {
 
     static var secondaryText: NSColor {
         dynamic(
-            dark: { isHighContrast() ? srgb(0xCECED0) : srgb(0xA5A5AF) },
-            light: { isHighContrast() ? srgb(0x3C3C3E) : srgb(0x61616B) }
+            dark: { isHighContrast ? srgb(0xCECED0) : srgb(0xA5A5AF) },
+            light: { isHighContrast ? srgb(0x3C3C3E) : srgb(0x61616B) }
         )
     }
 
     static var tertiaryText: NSColor {
         dynamic(
-            dark: { isHighContrast() ? srgb(0xB4B4B6) : srgb(0x94949F) },
-            light: { isHighContrast() ? srgb(0x4E4E50) : srgb(0x696974) }
+            dark: { isHighContrast ? srgb(0xB4B4B6) : srgb(0x94949F) },
+            light: { isHighContrast ? srgb(0x4E4E50) : srgb(0x696974) }
         )
     }
 
     static var remainingTick: NSColor {
         dynamic(
-            dark: { isHighContrast() ? srgb(0x666668) : srgb(0x494950) },
-            light: { isHighContrast() ? srgb(0x9C9C9E) : srgb(0xC8C8C9) }
+            dark: { isHighContrast ? srgb(0x666668) : srgb(0x494950) },
+            light: { isHighContrast ? srgb(0x9C9C9E) : srgb(0xC8C8C9) }
         )
+    }
+
+    /// Spoken playback timestamp, e.g. "1:23".
+    static func formatSpokenTime(_ milliseconds: UInt32) -> String {
+        let totalSeconds = Int(milliseconds / 1000)
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        return String(format: "%d:%02d", minutes, seconds)
     }
 
     /// Braun Amber for setup, stopped playback and covers without a usable hue.
@@ -89,34 +143,67 @@ enum PicoSpotTheme {
         guard let source = image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
               let space = CGColorSpace(name: CGColorSpace.sRGB) else { return fallbackAccent }
 
-        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 8 * 8 * 4) { pixels in
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16 * 16 * 4) { pixels in
             guard let context = CGContext(
-                data: pixels.baseAddress, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                data: pixels.baseAddress, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64,
                 space: space, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return fallbackAccent }
             context.setBlendMode(.copy)
             context.interpolationQuality = .medium
-            context.draw(source, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+            context.draw(source, in: CGRect(x: 0, y: 0, width: 16, height: 16))
 
-            var bestScore = 0.0
-            var best = SIMD3<Double>.zero
-            for offset in stride(from: 0, to: pixels.count, by: 4) {
+            var counts = [Int](repeating: 0, count: 12)
+            var saturationSums = [Double](repeating: 0, count: 12)
+            var midtoneSums = [Double](repeating: 0, count: 12)
+            var rgbSums = [SIMD3<Double>](repeating: .zero, count: 12)
+
+            for offset in stride(from: 0, to: 16 * 16 * 4, by: 4) {
                 let alpha = Double(pixels[offset + 3])
                 guard alpha >= 128 else { continue }
                 let rgb = SIMD3(Double(pixels[offset]), Double(pixels[offset + 1]), Double(pixels[offset + 2])) / alpha
                 let peak = rgb.max()
-                guard peak > 0.14, rgb.min() < 0.93 else { continue }
-                let saturation = (peak - rgb.min()) / peak
+                let minimum = rgb.min()
+                guard peak > 0.14, minimum < 0.93 else { continue }
+                let saturation = (peak - minimum) / peak
                 guard saturation >= 0.14 else { continue }
+
+                let chroma = peak - minimum
+                let hue: Double
+                if peak == rgb.x {
+                    hue = ((rgb.y - rgb.z) / chroma).truncatingRemainder(dividingBy: 6)
+                } else if peak == rgb.y {
+                    hue = (rgb.z - rgb.x) / chroma + 2
+                } else {
+                    hue = (rgb.x - rgb.y) / chroma + 4
+                }
+                var degrees = hue * 60
+                if degrees < 0 { degrees += 360 }
+                let bucket = min(11, max(0, Int(degrees / 30)))
+
                 // Favor vivid midtones over highlights and noisy, almost-black shadows.
                 let luma = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
-                let score = saturation * (1 - abs(luma - 0.5))
+                let midtoneWeight = 1.0 - abs(luma - 0.5)
+                counts[bucket] += 1
+                saturationSums[bucket] += saturation
+                midtoneSums[bucket] += midtoneWeight
+                rgbSums[bucket] += rgb
+            }
+
+            var bestScore = 0.0
+            var bestIndex = -1
+            for bucket in 0..<12 where counts[bucket] > 0 {
+                let count = Double(counts[bucket])
+                let meanSaturation = saturationSums[bucket] / count
+                let meanMidtoneWeight = midtoneSums[bucket] / count
+                let score = count * meanSaturation * meanMidtoneWeight
                 if score > bestScore {
                     bestScore = score
-                    best = rgb
+                    bestIndex = bucket
                 }
             }
-            return bestScore > 0 ? playbackColor(for: best) : fallbackAccent
+            guard bestIndex >= 0, counts[bestIndex] > 0 else { return fallbackAccent }
+            let averageRGB = rgbSums[bestIndex] / Double(counts[bestIndex])
+            return playbackColor(for: averageRGB)
         }
     }
 
@@ -158,8 +245,8 @@ enum PicoSpotTheme {
 
     static var selectionFill: NSColor {
         dynamic(
-            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast() ? 0.15 : 0.075) },
-            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast() ? 0.13 : 0.07) }
+            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast ? 0.15 : 0.075) },
+            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast ? 0.13 : 0.07) }
         )
     }
 
@@ -172,15 +259,15 @@ enum PicoSpotTheme {
 
     static var divider: NSColor {
         dynamic(
-            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast() ? 0.28 : 0.1) },
-            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast() ? 0.24 : 0.115) }
+            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast ? 0.28 : 0.1) },
+            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast ? 0.24 : 0.115) }
         )
     }
 
     static var subtleBorder: NSColor {
         dynamic(
-            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast() ? 0.22 : 0.12) },
-            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast() ? 0.20 : 0.12) }
+            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast ? 0.22 : 0.12) },
+            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast ? 0.20 : 0.12) }
         )
     }
 
@@ -193,8 +280,8 @@ enum PicoSpotTheme {
 
     static var keycapBorder: NSColor {
         dynamic(
-            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast() ? 0.22 : 0.11) },
-            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast() ? 0.20 : 0.11) }
+            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast ? 0.22 : 0.11) },
+            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast ? 0.20 : 0.11) }
         )
     }
 
@@ -208,8 +295,8 @@ enum PicoSpotTheme {
 
     static var actionsBorder: NSColor {
         dynamic(
-            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast() ? 0.34 : 0.16) },
-            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast() ? 0.24 : 0.115) }
+            dark: { NSColor(srgbRed: 1, green: 1, blue: 1, alpha: isHighContrast ? 0.34 : 0.16) },
+            light: { NSColor(srgbRed: 0, green: 0, blue: 0, alpha: isHighContrast ? 0.24 : 0.115) }
         )
     }
 
@@ -326,6 +413,8 @@ final class TickScrubberView: NSControl, @preconcurrency NSAccessibilitySlider {
 
     var onPreviewFraction: ((Double) -> Void)?
     var onCommitFraction: ((Double) -> Void)?
+    var onCancelDrag: (() -> Void)?
+    var durationMs: UInt32 = 0
     var elapsedColor = PicoSpotTheme.fallbackAccent {
         didSet { needsDisplay = true }
     }
@@ -410,6 +499,53 @@ final class TickScrubberView: NSControl, @preconcurrency NSAccessibilitySlider {
         return max(0, min(1, Double((point.x - Self.tickWidth / 2) / usableWidth)))
     }
 
+    override var focusRingMaskBounds: NSRect {
+        bounds.insetBy(dx: -3, dy: -3)
+    }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds.insetBy(dx: -2, dy: -2), xRadius: 4, yRadius: 4).fill()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 {
+            guard isDragging else {
+                super.keyDown(with: event)
+                return
+            }
+            cancelDragging()
+            onCancelDrag?()
+            needsDisplay = true
+            return
+        }
+        guard hasKnownDuration, durationMs > 0 else {
+            super.keyDown(with: event)
+            return
+        }
+        let duration = Int64(durationMs)
+        let current = Int64((max(0, min(1, fraction)) * Double(duration)).rounded())
+        var target: Int64?
+        switch event.keyCode {
+        case 123: target = current - 5_000
+        case 124: target = current + 5_000
+        case 116: target = current + 15_000
+        case 121: target = current - 15_000
+        case 115: target = 0
+        case 119: target = duration
+        default: break
+        }
+        guard let target else {
+            super.keyDown(with: event)
+            return
+        }
+        let clamped = max(0, min(duration, target))
+        fraction = Double(clamped) / Double(duration)
+        needsDisplay = true
+        onPreviewFraction?(fraction)
+        onCommitFraction?(fraction)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard hasKnownDuration else { return }
         isDragging = true
@@ -440,7 +576,9 @@ final class TickScrubberView: NSControl, @preconcurrency NSAccessibilitySlider {
     // MARK: NSAccessibilitySlider
 
     override func accessibilityValue() -> Any? {
-        hasKnownDuration ? Int(round(fraction * 100)) : 0
+        guard hasKnownDuration, durationMs > 0 else { return "0:00" }
+        let positionMs = UInt32((max(0, min(1, fraction)) * Double(durationMs)).rounded())
+        return "\(PicoSpotTheme.formatSpokenTime(positionMs)) of \(PicoSpotTheme.formatSpokenTime(durationMs))"
     }
 
     override func accessibilityPerformIncrement() -> Bool {
