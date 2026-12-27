@@ -35,6 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
     private var artworkTask: Task<Void, Never>?
     private var signInTask: Task<Void, Never>?
+    private var signInGeneration = 0
+    private var likedCheckTask: Task<Void, Never>?
+    private var likedGeneration = 0
     private var sigtermSource: DispatchSourceSignal?
 
     override init() {
@@ -110,6 +113,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         sigtermSource?.cancel()
         sigtermSource = nil
         signInTask?.cancel()
+        signInGeneration += 1
+        likedCheckTask?.cancel()
+        likedCheckTask = nil
+        likedGeneration += 1
         artworkTask?.cancel()
         popoverVC.handlePopoverClosed()
         engine?.shutdown()
@@ -121,12 +128,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func wireMediaKeys() {
-        mediaKeys.onPlay = { [weak self] in self?.engine?.play() }
-        mediaKeys.onPause = { [weak self] in self?.engine?.pause() }
-        mediaKeys.onPlayPause = { [weak self] in self?.engine?.playPause() }
-        mediaKeys.onNext = { [weak self] in self?.engine?.next() }
-        mediaKeys.onPrevious = { [weak self] in self?.engine?.previous() }
-        mediaKeys.onSeek = { [weak self] ms in self?.seek(to: ms) }
+        mediaKeys.onPlay = { [weak self] in self?.engine?.play() ?? false }
+        mediaKeys.onPause = { [weak self] in self?.engine?.pause() ?? false }
+        mediaKeys.onPlayPause = { [weak self] in self?.engine?.playPause() ?? false }
+        mediaKeys.onNext = { [weak self] in self?.engine?.next() ?? false }
+        mediaKeys.onPrevious = { [weak self] in self?.engine?.previous() ?? false }
+        mediaKeys.onSeek = { [weak self] ms in self?.seek(to: ms) ?? false }
     }
 
     private func makeActions() -> PopoverActions {
@@ -141,10 +148,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onPlayPause: { [weak self] in self?.engine?.playPause() },
             onPrevious: { [weak self] in self?.engine?.previous() },
             onNext: { [weak self] in self?.engine?.next() },
-            onSeek: { [weak self] ms in self?.seek(to: ms) },
+            onSeek: { [weak self] ms in _ = self?.seek(to: ms) },
             onSetVolume: { [weak self] volume in
                 self?.volume = volume
                 self?.engine?.setVolume(volume)
+                self?.engine?.updateInitialVolume(volume)
             },
             onToggleShuffle: { [weak self] in self?.toggleShuffle() },
             onCycleRepeat: { [weak self] in self?.cycleRepeat() },
@@ -167,6 +175,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: Auth / Soloist Startup
 
     private func bootstrapAuth() async {
+        await auth.setOnSessionExpired { [weak self] in
+            await MainActor.run {
+                self?.forceSignOut(
+                    message: "Spotify session expired. Please sign in again.",
+                    preserveClientID: true
+                )
+            }
+        }
         if await auth.hasCredentials() {
             isSignedIn = true
             statusBar.setSignedIn(true)
@@ -188,13 +204,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func beginSignIn(clientID: String, soloistAPIKey: String) {
         signInTask?.cancel()
         signInTask = nil
+        signInGeneration += 1
+        let generation = signInGeneration
         popoverVC.setOnboardingBusy(true)
         signInTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(100))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.signInGeneration == generation else { return }
             do {
                 _ = try await self.auth.signIn(clientID: clientID, soloistAPIKey: soloistAPIKey)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.signInGeneration == generation else { return }
                 self.signInTask = nil
                 self.isSignedIn = true
                 self.statusBar.setSignedIn(true)
@@ -202,8 +220,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.popoverVC.showMain()
                 await self.startSoloistIfConfigured()
             } catch is CancellationError {
-                return
+                guard self.signInGeneration == generation else { return }
+                self.signInTask = nil
+                self.popoverVC.setOnboardingBusy(false)
             } catch {
+                guard self.signInGeneration == generation else { return }
                 self.signInTask = nil
                 self.popoverVC.setOnboardingBusy(false)
                 self.popoverVC.showOnboardingError(error.localizedDescription)
@@ -246,6 +267,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         engine?.disconnect()
         deviceID = nil
         soloistLoggedIn = false
+        playbackState = .stopped
+        positionMs = 0
+        popoverVC.setPlaybackState(.stopped, positionMs: 0, durationMs: durationMs)
+        mediaKeys.setPlaybackState(.stopped)
+        statusBar.setPlaying(false)
         statusBar.setEngineStatus(soloistFound ? "Disconnected" : "Soloist Missing")
     }
 
@@ -304,6 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func forceSignOut(message: String?, preserveClientID: Bool) {
         signInTask?.cancel()
         signInTask = nil
+        signInGeneration += 1
         isSignedIn = false
         deviceID = nil
         soloistLoggedIn = false
@@ -313,6 +340,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         durationMs = 0
         isLiked = false
         engineNotice = nil
+        likedCheckTask?.cancel()
+        likedCheckTask = nil
+        likedGeneration += 1
         artworkTask?.cancel()
         artworkTask = nil
 
@@ -326,6 +356,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popoverVC.setNowPlayingTrack(nil)
         popoverVC.setPlaybackState(.stopped, positionMs: 0, durationMs: 0)
         popoverVC.setLiked(false)
+        if !preserveClientID {
+            popoverVC.clearOnboardingFields()
+        }
         popoverVC.showOnboarding(message: message)
         if !soloistFound { popoverVC.setSoloistBinaryMissing(true) }
 
@@ -371,6 +404,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 statusBar.setEngineStatus(soloistFound ? "Disconnected" : "Soloist Missing")
                 deviceID = nil
                 soloistLoggedIn = false
+                playbackState = .stopped
+                positionMs = 0
+                popoverVC.setPlaybackState(.stopped, positionMs: 0, durationMs: durationMs)
+                mediaKeys.setPlaybackState(.stopped)
+                statusBar.setPlaying(false)
             }
 
         case .authStateChanged(let loggedIn):
@@ -401,6 +439,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             durationMs = track.durationMs
             positionMs = 0
             isLiked = false
+            likedCheckTask?.cancel()
+            likedCheckTask = nil
+            likedGeneration += 1
             popoverVC.setNowPlayingTrack(track)
             popoverVC.setLiked(false)
             statusBar.updateNowPlaying(title: track.title, artist: track.artist)
@@ -419,6 +460,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .volumeChanged(let newVolume):
             volume = newVolume
             popoverVC.setVolume(newVolume)
+            engine?.updateInitialVolume(newVolume)
 
         case .modesChanged(let newShuffle, let newRepeat):
             shuffle = newShuffle
@@ -498,10 +540,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func seek(to ms: UInt32) {
+    @discardableResult
+    private func seek(to ms: UInt32) -> Bool {
         positionMs = ms
-        engine?.seek(positionMs: ms)
+        let sent = engine?.seek(positionMs: ms) ?? false
         mediaKeys.setPosition(ms, durationMs: durationMs)
+        return sent
     }
 
     private func toggleShuffle() {
@@ -552,6 +596,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func setSaved(trackID: String, saved: Bool,
                           completion: @escaping (Bool) -> Void = { _ in }) {
+        likedCheckTask?.cancel()
+        likedCheckTask = nil
+        likedGeneration += 1
         let previous = isLiked
         let isCurrent = currentTrack?.trackID == trackID
         if isCurrent {
@@ -585,15 +632,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func checkLiked(track: EngineTrack) {
+        likedCheckTask?.cancel()
+        likedCheckTask = nil
+        likedGeneration += 1
+        let generation = likedGeneration
         guard let trackID = track.trackID else {
             popoverVC.setLiked(false)
             return
         }
-        Task { [weak self] in
+        likedCheckTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let liked = try await self.api.trackIsLiked(trackID: trackID)
-                guard self.currentTrack?.trackID == trackID else { return }
+                guard !Task.isCancelled,
+                      self.likedGeneration == generation,
+                      self.currentTrack?.trackID == trackID else { return }
                 self.isLiked = liked
                 self.popoverVC.setLiked(liked)
             } catch {
@@ -608,11 +661,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         mediaKeys.setArtwork(nil)
         popoverVC.setNowPlayingArtwork(nil)
 
-        guard let url = URL(string: track.artworkURL), !track.artworkURL.isEmpty else { return }
-        let cache = artworkCache
+        let url: URL? = track.artworkURL.isEmpty ? nil : URL(string: track.artworkURL)
+        artworkCache.setProtectedNowPlaying(artworkURL: url)
         if !popover.isShown {
-            cache.purgeKeepingOnlyNowPlaying(artworkURL: url)
+            artworkCache.purgeKeepingOnlyNowPlaying(artworkURL: url)
         }
+        guard let url else { return }
+        let cache = artworkCache
         artworkTask = Task { [weak self] in
             let image = await cache.image(for: url, maxPixelSize: 128)
             guard !Task.isCancelled, let self else { return }

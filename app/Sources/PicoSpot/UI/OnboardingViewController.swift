@@ -29,6 +29,7 @@ final class OnboardingViewController: NSViewController {
     private let signInButton = SignInButton(title: "Sign in with Spotify", target: nil, action: nil)
 
     private var isBusy = false
+    private var copyFeedbackTask: Task<Void, Never>?
 
     override func loadView() {
         let root = FlippedView(frame: NSRect(x: 0, y: 0, width: 340, height: 480))
@@ -190,6 +191,14 @@ final class OnboardingViewController: NSViewController {
         }
     }
 
+    func clearFields() {
+        clientIDField.stringValue = ""
+        soloistKeyField.stringValue = ""
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
+        copyButton.title = "Copy"
+    }
+
     @objc private func openDashboard() {
         if let url = URL(string: "https://developer.spotify.com/dashboard") {
             NSWorkspace.shared.open(url)
@@ -200,8 +209,13 @@ final class OnboardingViewController: NSViewController {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(OAuthPKCEClient.redirectURI, forType: .string)
         copyButton.title = "Copied"
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(1.5))
+            } catch {
+                return
+            }
             self?.copyButton.title = "Copy"
         }
     }

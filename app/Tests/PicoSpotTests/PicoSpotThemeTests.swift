@@ -84,4 +84,49 @@ struct PicoSpotThemeTests {
             #expect(resolved.greenComponent == resolved.blueComponent)
         }
     }
+
+    @Test func cancelDraggingResetsScrubberDragState() throws {
+        let scrubbingView = NowPlayingView(frame: NSRect(x: 0, y: 0, width: 340, height: NowPlayingView.height))
+        scrubbingView.setTrack(EngineTrack(
+            uri: "spotify:track:t",
+            title: "Track",
+            artist: "Artist",
+            album: "Album",
+            artworkURL: "",
+            durationMs: 120_000
+        ))
+        scrubbingView.setDuration(120_000)
+        let scrubber = try #require(scrubbingView.subviews.compactMap { $0 as? TickScrubberView }.first)
+        #expect(scrubber.hasKnownDuration)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: NowPlayingView.height),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = scrubbingView
+        defer { window.close() }
+
+        let point = scrubber.convert(NSPoint(x: scrubber.bounds.midX, y: scrubber.bounds.midY), to: nil)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: point,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        scrubber.mouseDown(with: down)
+        #expect(scrubber.isDragging)
+
+        scrubbingView.cancelScrubbing()
+        #expect(!scrubber.isDragging)
+        scrubber.update(fraction: 0.2, hasKnownDuration: true)
+        #expect(scrubber.highlightedTickIndex == 14)
+    }
 }

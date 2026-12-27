@@ -371,6 +371,11 @@ final class TickScrubberView: NSControl, @preconcurrency NSAccessibilitySlider {
         return Int(floor(clamped * Double(Self.tickCount - 1)))
     }
 
+    func cancelDragging() {
+        guard isDragging else { return }
+        isDragging = false
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let midY = bounds.midY
         let activeIdx = highlightedTickIndex

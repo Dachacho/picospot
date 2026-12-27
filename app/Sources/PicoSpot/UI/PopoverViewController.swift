@@ -500,6 +500,8 @@ final class PopoverViewController: NSViewController {
         onboardingVC.view.isHidden = true
         mainContainer.isHidden = false
         refreshCurrentView()
+        advanceProgressToNow()
+        updateProgressTimer()
         focusSearch()
     }
 
@@ -517,6 +519,10 @@ final class PopoverViewController: NSViewController {
 
     func prefillSoloistKey(_ key: String) {
         onboardingVC.prefillSoloistKey(key)
+    }
+
+    func clearOnboardingFields() {
+        onboardingVC.clearFields()
     }
 
     func setSoloistBinaryMissing(_ missing: Bool) {
@@ -711,11 +717,17 @@ final class PopoverViewController: NSViewController {
         artistDetail = nil
     }
 
+    private func cancelArtistLookup() {
+        artistLookupTask?.cancel()
+        artistLookupTask = nil
+    }
+
     func switchLibrary(to destination: LibraryDestination) {
         setActionsOpen(false)
         clearSnapshot()
         clearAlbum()
         clearArtist()
+        cancelArtistLookup()
         returnSearch = nil
         playlistDetail = nil
         libraryDestination = destination
@@ -743,14 +755,14 @@ final class PopoverViewController: NSViewController {
         invalidateProgressTimer()
         removeKeyMonitor()
         setActionsOpen(false)
+        nowPlaying.cancelScrubbing()
         resetBrowsingTasks(keepLocation: true)
         artworkCache.purgeKeepingOnlyNowPlaying(artworkURL: currentArtworkURL)
     }
 
     private func resetBrowsingTasks(keepLocation: Bool) {
         clearSnapshot()
-        artistLookupTask?.cancel()
-        artistLookupTask = nil
+        cancelArtistLookup()
         deviceMenuTask?.cancel()
         deviceMenuTask = nil
         tableView.menu?.removeAllItems()
@@ -821,6 +833,7 @@ final class PopoverViewController: NSViewController {
     // MARK: Engine state updates
 
     func setNowPlayingTrack(_ track: EngineTrack?) {
+        nowPlaying.cancelScrubbing()
         let previousTrackURI = currentTrack?.uri
         currentTrack = track
         currentArtworkURL = track.flatMap { URL(string: $0.artworkURL) }
@@ -1097,12 +1110,16 @@ final class PopoverViewController: NSViewController {
                 }
                 guard !Task.isCancelled, let self else { return }
                 self.snapshotTask = nil
+                guard self.playlistDetail == nil, self.libraryDestination == destination,
+                      !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
                 self.snapshot = tracks
-                if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil { self.refreshCurrentView() }
+                self.showError("")
+                self.refreshCurrentView()
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.snapshotTask = nil
-                guard !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
+                guard self.playlistDetail == nil, self.libraryDestination == destination,
+                      !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
                 self.updateStatusLabel()
                 let retry: () -> Void = { [weak self] in self?.switchLibrary(to: destination) }
                 if case SpotifyAPIError.httpError(403, _) = error {
@@ -1136,13 +1153,14 @@ final class PopoverViewController: NSViewController {
             do {
                 let page = try await self.api.playlists(offset: offset)
                 guard self.dataEpoch == epoch else { return }
+                self.showError("")
                 let items = page.itemList
                 if reset {
                     self.playlists = items
                 } else {
                     self.playlists.append(contentsOf: items)
                 }
-                self.playlistsNextOffset = page.next == nil ? nil : offset + items.count
+                self.playlistsNextOffset = page.next == nil || page.rawItemCount == 0 ? nil : offset + page.rawItemCount
                 self.playlistsLoaded = true
                 self.playlistsLoading = false
                 if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.libraryDestination == .playlists, self.playlistDetail == nil {
@@ -1198,6 +1216,7 @@ final class PopoverViewController: NSViewController {
             do {
                 let page = try await self.api.likedSongs(offset: offset)
                 guard self.dataEpoch == epoch, self.likedRevision == revision else { return }
+                self.showError("")
                 let tracks = page.itemList.compactMap(\.track)
                 for track in tracks {
                     self.recordLikedState(uri: track.uri, saved: true)
@@ -1207,7 +1226,7 @@ final class PopoverViewController: NSViewController {
                 } else {
                     self.likedTracks.append(contentsOf: tracks)
                 }
-                self.likedNextOffset = page.next == nil ? nil : offset + page.itemList.count
+                self.likedNextOffset = page.next == nil || page.rawItemCount == 0 ? nil : offset + page.rawItemCount
                 self.likedLoaded = true
                 self.likedLoading = false
                 if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .liked {
@@ -1259,9 +1278,10 @@ final class PopoverViewController: NSViewController {
                 guard self.dataEpoch == epoch,
                       var current = self.playlistDetail,
                       current.instance == instance else { return }
+                self.showError("")
                 let newTracks = page.itemList.compactMap(\.track)
                 current.tracks.append(contentsOf: newTracks)
-                current.nextOffset = page.next == nil ? nil : offset + page.itemList.count
+                current.nextOffset = page.next == nil || page.rawItemCount == 0 ? nil : offset + page.rawItemCount
                 current.loading = false
                 current.loaded = true
                 self.playlistDetail = current
@@ -1340,6 +1360,7 @@ final class PopoverViewController: NSViewController {
     }
 
     private func scheduleSearch(query: String, debounce: Bool = true) {
+        cancelArtistLookup()
         searchTask?.cancel()
         searchTask = nil
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1488,6 +1509,7 @@ final class PopoverViewController: NSViewController {
     }
 
     private func clearSearch() {
+        cancelArtistLookup()
         searchTask?.cancel()
         searchTask = nil
         isSearching = false
@@ -1500,6 +1522,7 @@ final class PopoverViewController: NSViewController {
 
     private func enterAlbum(_ album: SpotifyAlbum) {
         guard let id = album.id ?? album.spotifyURI?.components(separatedBy: ":").last, !id.isEmpty else { return }
+        cancelArtistLookup()
         clearAlbum()
         if isSearching {
             returnSearch = (currentSearchQuery, lastSearchRows, tableView.selectedRow)
@@ -1520,9 +1543,10 @@ final class PopoverViewController: NSViewController {
             do {
                 let page = try await api.albumTracks(albumID: id, offset: offset)
                 guard !Task.isCancelled, let self else { return }
+                self.showError("")
                 let items = page.itemList
                 self.albumDetail?.tracks.append(contentsOf: items.map { $0.withAlbum(album) })
-                self.albumDetail?.nextOffset = page.next == nil || items.isEmpty ? nil : offset + items.count
+                self.albumDetail?.nextOffset = page.next == nil || page.rawItemCount == 0 ? nil : offset + page.rawItemCount
                 self.albumDetail?.loading = false
                 guard !self.isSearching, let current = self.albumDetail else { return }
                 let previous = self.tableView.selectedRow
@@ -1566,6 +1590,7 @@ final class PopoverViewController: NSViewController {
     }
 
     private func enterArtist(_ artist: SpotifyArtist) {
+        cancelArtistLookup()
         let rawID = artist.id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !rawID.isEmpty else {
             if let uri = artist.spotifyURI {
@@ -1610,13 +1635,16 @@ final class PopoverViewController: NSViewController {
             let albumItems = albumsResult.value?.itemList ?? []
             current.albums = albumItems
             if let albumsPage = albumsResult.value {
-                current.albumsNextOffset = albumsPage.next == nil || albumItems.isEmpty ? nil : albumItems.count
+                current.albumsNextOffset = albumsPage.next == nil || albumsPage.rawItemCount == 0 ? nil : albumsPage.rawItemCount
             } else {
                 current.albumsNextOffset = nil
             }
             current.loading = false
             current.loaded = true
             self.artistDetail = current
+            if tracksResult.value != nil || albumsResult.value != nil {
+                self.showError("")
+            }
             if !self.isSearching, self.albumDetail == nil {
                 let previous = self.tableView.selectedRow
                 self.rows = self.artistDetailRows(current)
@@ -1661,9 +1689,10 @@ final class PopoverViewController: NSViewController {
                       !Task.isCancelled,
                       var current = self.artistDetail,
                       current.instance == instance else { return }
+                self.showError("")
                 let items = page.itemList
                 current.albums.append(contentsOf: items)
-                current.albumsNextOffset = page.next == nil || items.isEmpty ? nil : offset + items.count
+                current.albumsNextOffset = page.next == nil || page.rawItemCount == 0 ? nil : offset + page.rawItemCount
                 current.loadingMoreAlbums = false
                 self.artistDetail = current
                 if !self.isSearching, self.albumDetail == nil {
@@ -1746,6 +1775,8 @@ final class PopoverViewController: NSViewController {
     // MARK: Playlist drill-down
 
     private func enterPlaylist(_ playlist: SpotifyPlaylist) {
+        clearSnapshot()
+        cancelArtistLookup()
         if isSearching {
             returnSearch = (currentSearchQuery, lastSearchRows, tableView.selectedRow)
         } else {
@@ -2151,6 +2182,9 @@ final class PopoverViewController: NSViewController {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        if (searchField.currentEditor() as? NSTextView)?.hasMarkedText() == true {
+            return event
+        }
         if isOnboardingVisible {
             if event.keyCode == 53 {
                 actions.onRequestClose()
@@ -2328,6 +2362,7 @@ extension PopoverViewController: NSMenuDelegate {
 extension PopoverViewController: NSTextFieldDelegate {
     func controlTextDidChange(_ obj: Notification) {
         guard (obj.object as? NSTextField) === searchField else { return }
+        cancelArtistLookup()
         showError("")
         updateSearchControlsVisibility()
         let query = searchField.stringValue
@@ -2406,7 +2441,8 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
             )
         case .album(let album):
             let artist = album.artistNames.isEmpty ? "Album" : album.artistNames
-            return makeRowView(title: album.name, subtitle: artistDetail == nil ? artist : album.releaseYearAndType,
+            return makeRowView(title: album.name,
+                               subtitle: (isSearching || artistDetail == nil) ? artist : album.releaseYearAndType,
                                style: .album, artworkURL: album.displayImageURL)
         case .artist(let artist):
             return makeRowView(title: artist.name, subtitle: "Artist", style: .artist, artworkURL: artist.displayImageURL)

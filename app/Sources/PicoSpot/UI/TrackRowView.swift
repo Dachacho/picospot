@@ -191,6 +191,12 @@ final class TrackRowView: NSTableCellView {
         needsLayout = true
 
         guard !isBack else { return }
+        if let artworkURL, let cached = cache.cachedImage(for: artworkURL, maxPixelSize: 80) {
+            cover.contentTintColor = nil
+            cover.imageScaling = .scaleProportionallyUpOrDown
+            cover.image = cached
+            return
+        }
         cover.imageScaling = .scaleNone
         cover.contentTintColor = PicoSpotTheme.tertiaryText
         cover.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?

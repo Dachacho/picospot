@@ -217,6 +217,10 @@ final class NowPlayingView: NSView {
 
     // MARK: State updates
 
+    func cancelScrubbing() {
+        scrubber.cancelDragging()
+    }
+
     func setTrack(_ track: EngineTrack?) {
         if let track, !track.title.isEmpty {
             hasTrack = true

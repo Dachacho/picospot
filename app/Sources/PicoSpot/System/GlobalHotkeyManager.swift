@@ -1,10 +1,12 @@
 import AppKit
 import Carbon
+import Darwin
 
 /// Global hotkey via Carbon `RegisterEventHotKey` (zero Accessibility permission).
 @MainActor
 final class GlobalHotkeyManager {
     var onHotkey: (() -> Void)?
+    private(set) var isRegistered: Bool = false
 
     private nonisolated(unsafe) var hotKeyRef: EventHotKeyRef?
     private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
@@ -40,7 +42,9 @@ final class GlobalHotkeyManager {
             userData,
             &eventHandlerRef
         )
-        _ = status
+        if status != noErr {
+            fputs("[PicoSpot] InstallEventHandler failed (\(status))\n", stderr)
+        }
     }
 
     private func registerHotKey() {
@@ -54,7 +58,12 @@ final class GlobalHotkeyManager {
             0,
             &hotKeyRef
         )
-        _ = status
+        if status == noErr {
+            isRegistered = true
+        } else {
+            isRegistered = false
+            fputs("[PicoSpot] RegisterEventHotKey failed (\(status))\n", stderr)
+        }
     }
 
     func unregister() {
@@ -66,6 +75,7 @@ final class GlobalHotkeyManager {
             RemoveEventHandler(eventHandlerRef)
             self.eventHandlerRef = nil
         }
+        isRegistered = false
     }
 
     fileprivate func fire() {

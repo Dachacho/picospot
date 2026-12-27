@@ -4,12 +4,12 @@ import MediaPlayer
 /// Integrates with F7/F8/F9 media keys, AirPods, Lock Screen and Control Center.
 @MainActor
 final class MediaKeyController: NSObject {
-    var onPlay: (() -> Void)?
-    var onPause: (() -> Void)?
-    var onPlayPause: (() -> Void)?
-    var onNext: (() -> Void)?
-    var onPrevious: (() -> Void)?
-    var onSeek: ((UInt32) -> Void)?
+    var onPlay: (() -> Bool)?
+    var onPause: (() -> Bool)?
+    var onPlayPause: (() -> Bool)?
+    var onNext: (() -> Bool)?
+    var onPrevious: (() -> Bool)?
+    var onSeek: ((UInt32) -> Bool)?
 
     private var title: String?
     private var artist: String?
@@ -179,37 +179,35 @@ final class MediaKeyController: NSObject {
     // MARK: Remote Command Handlers
 
     @objc private func handlePlay(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        onPlay?()
-        return .success
+        (onPlay?() ?? false) ? .success : .commandFailed
     }
 
     @objc private func handlePause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        onPause?()
-        return .success
+        (onPause?() ?? false) ? .success : .commandFailed
     }
 
     @objc private func handleTogglePlayPause(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        onPlayPause?()
-        return .success
+        (onPlayPause?() ?? false) ? .success : .commandFailed
     }
 
     @objc private func handleNext(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        onNext?()
-        return .success
+        (onNext?() ?? false) ? .success : .commandFailed
     }
 
     @objc private func handlePrevious(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        onPrevious?()
-        return .success
+        (onPrevious?() ?? false) ? .success : .commandFailed
     }
 
     @objc private func handleChangePosition(_ event: MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
             return .commandFailed
         }
-        let ms = UInt32(max(0, positionEvent.positionTime * 1000.0))
+        let positionTime = positionEvent.positionTime
+        guard positionTime.isFinite, positionTime >= 0 else {
+            return .commandFailed
+        }
+        let ms = UInt32(min(Double(UInt32.max), positionTime * 1000.0))
         elapsedMs = ms
-        onSeek?(ms)
-        return .success
+        return (onSeek?(ms) ?? false) ? .success : .commandFailed
     }
 }
