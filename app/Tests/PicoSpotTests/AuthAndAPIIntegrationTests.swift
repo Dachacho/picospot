@@ -166,6 +166,9 @@ private final class IntegrationURLProtocol: URLProtocol, @unchecked Sendable {
         #expect(API.addToQueueURL(uri: "spotify:track:t", deviceID: "")?.query == "uri=spotify:track:t")
         #expect(API.devicesURL()?.path == "/v1/me/player/devices")
         #expect(API.transferPlaybackURL()?.path == "/v1/me/player")
+        #expect(API.currentUserURL()?.path == "/v1/me")
+        #expect(API.shuffleURL(state: true)?.query == "state=true")
+        #expect(API.shuffleURL(state: false, deviceID: "dev-1")?.query == "state=false&device_id=dev-1")
     }
 
     @Test func historyCatalogQueueAndConnectRequests() async throws {
@@ -178,7 +181,7 @@ private final class IntegrationURLProtocol: URLProtocol, @unchecked Sendable {
         let tokens = SpotifyTokenProvider(validToken: { token }, forceRefresh: { _ in throw SpotifyAPIError.unauthorized })
         let api = SpotifyWebAPIClient(tokens: tokens, session: session, baseURL: URL(string: "https://mock.invalid")!)
 
-        try await confirmation("Queue POST and both transfers", expectedCount: 3) { write in
+        try await confirmation("Queue POST, transfers, shuffle, and play", expectedCount: 5) { write in
             IntegrationURLProtocol.reset { request in
                 let url = try #require(request.url)
                 #expect(url.host == "mock.invalid")
@@ -208,6 +211,25 @@ private final class IntegrationURLProtocol: URLProtocol, @unchecked Sendable {
                     #expect(url.query == "uri=spotify:track:t&device_id=d%26e")
                     #expect(request.httpBody == nil)
                     #expect(request.httpBodyStream == nil)
+                    write()
+                    body = ""
+                case ("GET", "/v1/me"):
+                    #expect(url.query == nil)
+                    body = #"{"id":"user_123","uri":"spotify:user:user_123"}"#
+                case ("PUT", "/v1/me/player/shuffle"):
+                    #expect(url.query == "state=true&device_id=d")
+                    write()
+                    body = ""
+                case ("PUT", "/v1/me/player/play"):
+                    #expect(url.query == "device_id=d")
+                    let stream = try #require(request.httpBodyStream ?? request.httpBody.map(InputStream.init(data:)))
+                    stream.open()
+                    defer { stream.close() }
+                    let json = try JSONSerialization.jsonObject(with: stream)
+                    let payload = try #require(json as? [String: Any])
+                    #expect(payload["context_uri"] as? String == "spotify:user:user_123:collection")
+                    let offset = try #require(payload["offset"] as? [String: Any])
+                    #expect(offset["position"] as? Int == 4)
                     write()
                     body = ""
                 case ("PUT", "/v1/me/player"):
@@ -248,6 +270,10 @@ private final class IntegrationURLProtocol: URLProtocol, @unchecked Sendable {
             try await api.addToQueue(uri: "spotify:track:t", deviceID: "d&e")
             try await api.transferPlayback(deviceID: "d")
             try await api.transferPlayback(deviceID: "paused", play: false)
+            let me = try await api.currentUser()
+            #expect(me.likedSongsCollectionURI == "spotify:user:user_123:collection")
+            try await api.play(deviceID: "d", contextURI: me.likedSongsCollectionURI, offsetPosition: 4)
+            try await api.setShuffle(true, deviceID: "d")
         }
     }
 
