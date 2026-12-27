@@ -90,8 +90,8 @@ struct SpotifyTokenProvider: Sendable {
 final class SpotifyWebAPIClient: Sendable {
     static let baseURL = URL(string: "https://api.spotify.com")!
 
-    private static let rateLimitLock = NSLock()
-    nonisolated(unsafe) private static var sharedRateLimitUntil: Date?
+    private let rateLimitLock = NSLock()
+    nonisolated(unsafe) private var rateLimitUntil: Date?
 
     private let session: URLSession
     private let tokens: SpotifyTokenProvider
@@ -406,37 +406,37 @@ final class SpotifyWebAPIClient: Sendable {
 
     // MARK: Retry / error handling
 
-    /// Remaining seconds in the shared Retry-After window (0 when no gate is active).
+    /// Remaining seconds in the Retry-After window (0 when no gate is active).
     var activeRateLimitRemainingSeconds: TimeInterval {
-        Self.currentRateLimitRemaining()
+        currentRateLimitRemaining()
     }
 
-    /// Clears the shared Retry-After gate (used by tests for isolation).
+    /// Clears the Retry-After gate (used by tests for isolation).
     func resetRateLimitGate() {
-        Self.rateLimitLock.lock()
-        Self.sharedRateLimitUntil = nil
-        Self.rateLimitLock.unlock()
+        rateLimitLock.lock()
+        rateLimitUntil = nil
+        rateLimitLock.unlock()
     }
 
-    private static func currentRateLimitRemaining(now: Date = Date()) -> TimeInterval {
+    private func currentRateLimitRemaining(now: Date = Date()) -> TimeInterval {
         rateLimitLock.lock()
         defer { rateLimitLock.unlock() }
-        guard let until = sharedRateLimitUntil else { return 0 }
+        guard let until = rateLimitUntil else { return 0 }
         let remaining = until.timeIntervalSince(now)
         if remaining <= 0 {
-            sharedRateLimitUntil = nil
+            rateLimitUntil = nil
             return 0
         }
         return remaining
     }
 
-    private static func setSharedRateLimit(until date: Date) {
+    private func setRateLimit(until date: Date) {
         rateLimitLock.lock()
         defer { rateLimitLock.unlock() }
-        if let existing = sharedRateLimitUntil, existing >= date {
+        if let existing = rateLimitUntil, existing >= date {
             return
         }
-        sharedRateLimitUntil = date
+        rateLimitUntil = date
     }
 
     static func retryDelay(from response: HTTPURLResponse,
@@ -469,9 +469,9 @@ final class SpotifyWebAPIClient: Sendable {
     }
 
     private func execute(_ baseRequest: URLRequest) async throws -> Data {
-        // Fail fast while a shared Retry-After window is active so concurrent
+        // Fail fast while a Retry-After window is active so concurrent
         // or subsequent requests do not hammer Spotify.
-        if Self.currentRateLimitRemaining() > 0 {
+        if currentRateLimitRemaining() > 0 {
             throw SpotifyAPIError.rateLimited
         }
         var token = try await tokens.validToken()
@@ -479,7 +479,7 @@ final class SpotifyWebAPIClient: Sendable {
         var rateLimitAttempts = 0
 
         while true {
-            if Self.currentRateLimitRemaining() > 0 {
+            if currentRateLimitRemaining() > 0 {
                 throw SpotifyAPIError.rateLimited
             }
             var request = baseRequest
@@ -518,7 +518,7 @@ final class SpotifyWebAPIClient: Sendable {
                         try await Task.sleep(for: .milliseconds(Int(delay * 1000)))
                     }
                 } else {
-                    Self.setSharedRateLimit(until: Date().addingTimeInterval(delay))
+                    setRateLimit(until: Date().addingTimeInterval(delay))
                     throw SpotifyAPIError.rateLimited
                 }
             default:

@@ -3,6 +3,7 @@ import AppKit
 @MainActor
 struct PopoverActions {
     var onSignIn: (String, String) -> Void
+    var onCancelSignIn: () -> Void = {}
     var onPlayTrack: (SpotifyTrack, String?, [String]?, @escaping () -> Void) -> Void
     var onPlayContext: (String) -> Void
     var onPlayPause: () -> Void
@@ -523,6 +524,34 @@ final class PopoverViewController: NSViewController {
 
     func clearOnboardingFields() {
         onboardingVC.clearFields()
+    }
+
+    func clearOnboardingDraft() {
+        onboardingVC.clearSavedDraft()
+    }
+
+    func showPersistentNotice(_ message: String, style: BannerStyle = .error,
+                              actionTitle: String? = nil, action: (() -> Void)? = nil) {
+        showError(message, style: style, actionTitle: actionTitle, action: action)
+    }
+
+    func clearPersistentNotice() {
+        showError("")
+    }
+
+    func showToast(_ message: String, actionTitle: String? = nil, action: (() -> Void)? = nil,
+                   autoDismissSeconds: Double = 2.5) {
+        showInfo(message, actionTitle: actionTitle, action: action, autoDismissSeconds: autoDismissSeconds)
+    }
+
+    func setActiveDeviceName(_ name: String?) {
+        nowPlaying.setActiveDeviceName(name)
+    }
+
+    func isKnownSavedTrack(uri: String) -> Bool? {
+        if knownSavedTrackURIs.contains(uri) { return true }
+        if knownUnsavedTrackURIs.contains(uri) { return false }
+        return nil
     }
 
     func setSoloistBinaryMissing(_ missing: Bool) {
