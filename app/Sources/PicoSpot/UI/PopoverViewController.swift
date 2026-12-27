@@ -39,14 +39,21 @@ final class PopoverViewController: NSViewController {
         var title: String { rawValue }
     }
 
+    private enum HeaderAction {
+        case seeAll(SearchFilter)
+        case clearRecents
+    }
+
     private enum Row {
-        case header(String)
+        case header(String, action: HeaderAction? = nil)
         case back(String)
         case likedSongs
+        case topResult(SearchTopResult)
         case track(SpotifyTrack, contextURI: String?)
         case album(SpotifyAlbum)
         case artist(SpotifyArtist)
         case playlist(SpotifyPlaylist)
+        case recent(RecentSearchItem)
     }
 
     private enum SearchTopResult {
@@ -55,18 +62,35 @@ final class PopoverViewController: NSViewController {
         case album(SpotifyAlbum)
         case playlist(SpotifyPlaylist)
 
-        var row: Row {
+        var recentItem: RecentSearchItem {
             switch self {
-            case .track(let track):
-                return .track(track, contextURI: nil)
-            case .artist(let artist):
-                return .artist(artist)
-            case .album(let album):
-                return .album(album)
-            case .playlist(let playlist):
-                return .playlist(playlist)
+            case .track(let track): return .track(track)
+            case .artist(let artist): return .artist(artist)
+            case .album(let album): return .album(album)
+            case .playlist(let playlist): return .playlist(playlist)
             }
         }
+    }
+
+    private struct SearchSessionResult {
+        let query: String
+        let bestMatch: SpotifyBestMatch?
+        var tracks: [SpotifyTrack]
+        var tracksNextOffset: Int?
+        var artists: [SpotifyArtist]
+        var artistsNextOffset: Int?
+        var albums: [SpotifyAlbum]
+        var albumsNextOffset: Int?
+        var playlists: [SpotifyPlaylist]
+        var playlistsNextOffset: Int?
+    }
+
+    private struct ReturnSearchState {
+        let query: String
+        let filter: SearchFilter
+        let result: SearchSessionResult?
+        let rows: [Row]
+        let selection: Int
     }
 
     private struct BannerNotice {
@@ -102,7 +126,7 @@ final class PopoverViewController: NSViewController {
     private var artistTask: Task<Void, Never>?
     private var artistLookupTask: Task<Void, Never>?
     private var deviceMenuTask: Task<Void, Never>?
-    private var returnSearch: (query: String, rows: [Row], selection: Int)?
+    private var returnSearch: ReturnSearchState?
     private var snapshot: [SpotifyTrack]?
     private var snapshotTask: Task<Void, Never>?
     private var homeRows: [Row]?
@@ -124,6 +148,7 @@ final class PopoverViewController: NSViewController {
     private let api: SpotifyWebAPIClient
     private let artworkCache: ArtworkCache
     private let actions: PopoverActions
+    private let recentSearchesStore: RecentSearchesStore
     private let searchDebounceInterval: Duration
     private let progressTimerInterval: TimeInterval
     private let onboardingVC = OnboardingViewController()
@@ -139,10 +164,16 @@ final class PopoverViewController: NSViewController {
     private let searchDivider = HairlineView()
     private let searchFocusUnderline = NSView()
     private lazy var libraryEdge = searchField.trailingAnchor.constraint(equalTo: libraryButton.leadingAnchor, constant: -8)
+    private lazy var recentEdge = searchField.trailingAnchor.constraint(equalTo: recentSearchesButton.leadingAnchor, constant: -6)
     private lazy var clearEdge = searchField.trailingAnchor.constraint(equalTo: clearSearchButton.leadingAnchor, constant: -8)
     private let searchField = NSTextField()
+    private let recentSearchesButton = QuietSymbolButton()
     private let libraryButton = LibrarySelectorButton()
     private let clearSearchButton = QuietSymbolButton()
+
+    // Spotify-style category filter pills (shown only while searching)
+    private let searchFilterBar = SearchFilterBarView()
+    private var searchFilterHeightConstraint: NSLayoutConstraint?
 
     // Recoverable error bar (below search, shrinks only the list)
     private let errorContainer = NSView()
@@ -175,14 +206,18 @@ final class PopoverViewController: NSViewController {
     // Data state
     private var libraryDestination: LibraryDestination = .home
     private var isSearching = false
+    private var isShowingRecentSearches = false
+    private var activeSearchFilter: SearchFilter = .all
+    private var activeSearchResult: SearchSessionResult?
     private var rows: [Row] = [] {
         didSet { updatePrimaryAction() }
     }
     private var lastSearchRows: [Row] = []
     private var currentSearchQuery = ""
     private var searchTask: Task<Void, Never>?
+    private var searchPaginationTask: Task<Void, Never>?
     private var searchLoadingDelayTask: Task<Void, Never>?
-    private var searchCache: [String: [Row]] = [:]
+    private var searchCache: [String: SearchSessionResult] = [:]
     private var searchCacheOrder: [String] = []
     private let searchCacheLimit = 16
     private var isSearchingStatusVisible = false
@@ -239,12 +274,14 @@ final class PopoverViewController: NSViewController {
         api: SpotifyWebAPIClient,
         artworkCache: ArtworkCache,
         actions: PopoverActions,
+        recentSearchesStore: RecentSearchesStore = RecentSearchesStore(),
         searchDebounceInterval: Duration = .milliseconds(250),
         progressTimerInterval: TimeInterval = 1.0
     ) {
         self.api = api
         self.artworkCache = artworkCache
         self.actions = actions
+        self.recentSearchesStore = recentSearchesStore
         self.searchDebounceInterval = searchDebounceInterval
         self.progressTimerInterval = progressTimerInterval
         super.init(nibName: nil, bundle: nil)
@@ -333,6 +370,15 @@ final class PopoverViewController: NSViewController {
         searchField.setAccessibilityLabel("Search Spotify")
         searchField.translatesAutoresizingMaskIntoConstraints = false
 
+        recentSearchesButton.setSymbol("clock.arrow.circlepath", pointSize: 12.5, weight: .medium, accessibility: "Recent searches")
+        recentSearchesButton.normalTint = PicoSpotTheme.secondaryText
+        recentSearchesButton.cornerRadius = 11
+        recentSearchesButton.toolTip = "Recent searches"
+        recentSearchesButton.target = self
+        recentSearchesButton.action = #selector(toggleRecentSearchesPressed)
+        recentSearchesButton.isHidden = recentSearchesStore.items.isEmpty
+        recentSearchesButton.translatesAutoresizingMaskIntoConstraints = false
+
         libraryButton.titleText = libraryDestination.title
         libraryButton.onClick = { [weak self] in self?.showLibraryMenu() }
         libraryButton.translatesAutoresizingMaskIntoConstraints = false
@@ -347,8 +393,18 @@ final class PopoverViewController: NSViewController {
 
         searchBarContainer.addSubview(searchIcon)
         searchBarContainer.addSubview(searchField)
+        searchBarContainer.addSubview(recentSearchesButton)
         searchBarContainer.addSubview(libraryButton)
         searchBarContainer.addSubview(clearSearchButton)
+
+        // Category filter pills (visible only during search)
+        searchFilterBar.isHidden = true
+        searchFilterBar.translatesAutoresizingMaskIntoConstraints = false
+        searchFilterBar.onSelectFilter = { [weak self] filter in
+            self?.selectSearchFilter(filter)
+        }
+        let filterHeight = searchFilterBar.heightAnchor.constraint(equalToConstant: 0)
+        searchFilterHeightConstraint = filterHeight
 
         // Error banner (below search, shrinks only list)
         errorContainer.isHidden = true
@@ -474,7 +530,7 @@ final class PopoverViewController: NSViewController {
         actionsPanel.onOpenDevices = { [weak self] in self?.openDeviceSwitcher() }
         actionsPanel.onOpenAppMenu = { [weak self] in self?.actions.onSettings() }
 
-        for subview in [nowPlaying, searchBarContainer, errorContainer, scrollView, statusLabel, toastPill, actionsPanel] {
+        for subview in [nowPlaying, searchBarContainer, searchFilterBar, errorContainer, scrollView, statusLabel, toastPill, actionsPanel] {
             mainContainer.addSubview(subview)
         }
 
@@ -512,6 +568,11 @@ final class PopoverViewController: NSViewController {
             libraryEdge,
             searchField.centerYAnchor.constraint(equalTo: searchBarContainer.centerYAnchor),
 
+            recentSearchesButton.trailingAnchor.constraint(equalTo: libraryButton.leadingAnchor, constant: -4),
+            recentSearchesButton.centerYAnchor.constraint(equalTo: searchBarContainer.centerYAnchor),
+            recentSearchesButton.widthAnchor.constraint(equalToConstant: 24),
+            recentSearchesButton.heightAnchor.constraint(equalToConstant: 24),
+
             libraryButton.trailingAnchor.constraint(equalTo: searchBarContainer.trailingAnchor, constant: -16),
             libraryButton.centerYAnchor.constraint(equalTo: searchBarContainer.centerYAnchor),
             libraryButton.heightAnchor.constraint(equalToConstant: 25),
@@ -521,7 +582,12 @@ final class PopoverViewController: NSViewController {
             clearSearchButton.widthAnchor.constraint(equalToConstant: 24),
             clearSearchButton.heightAnchor.constraint(equalToConstant: 24),
 
-            errorContainer.topAnchor.constraint(equalTo: searchBarContainer.bottomAnchor),
+            searchFilterBar.topAnchor.constraint(equalTo: searchBarContainer.bottomAnchor),
+            searchFilterBar.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor),
+            searchFilterBar.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor),
+            filterHeight,
+
+            errorContainer.topAnchor.constraint(equalTo: searchFilterBar.bottomAnchor),
             errorContainer.leadingAnchor.constraint(equalTo: mainContainer.leadingAnchor, constant: 19),
             errorContainer.trailingAnchor.constraint(equalTo: mainContainer.trailingAnchor, constant: -19),
             collapsedConstraint,
@@ -571,7 +637,7 @@ final class PopoverViewController: NSViewController {
 
     private func applyPlatformCompactMetrics() {
         let setter = NSSelectorFromString("setPrefersCompactControlSizeMetrics:")
-        let controls: [NSView] = [searchField, clearSearchButton, libraryButton, errorActionButton, toastActionButton]
+        let controls: [NSView] = [searchField, recentSearchesButton, clearSearchButton, libraryButton, errorActionButton, toastActionButton]
         for control in controls where control.responds(to: setter) {
             control.setValue(NSNumber(value: true), forKey: "prefersCompactControlSizeMetrics")
         }
@@ -833,10 +899,23 @@ final class PopoverViewController: NSViewController {
             } else if searchTask != nil {
                 text = isSearchingStatusVisible ? "Searching…" : ""
             } else if searchTask == nil, !currentSearchQuery.isEmpty, !searchFailed {
-                text = "No results for ‘\(currentSearchQuery)’\nTry a shorter title or artist name."
+                switch activeSearchFilter {
+                case .all:
+                    text = "No results for ‘\(currentSearchQuery)’\nTry a shorter title or artist name."
+                case .songs:
+                    text = "No songs for ‘\(currentSearchQuery)’"
+                case .artists:
+                    text = "No artists for ‘\(currentSearchQuery)’"
+                case .albums:
+                    text = "No albums for ‘\(currentSearchQuery)’"
+                case .playlists:
+                    text = "No playlists for ‘\(currentSearchQuery)’"
+                }
             } else {
                 text = ""
             }
+        } else if isShowingRecentSearches {
+            text = recentSearchesStore.items.isEmpty ? "No recent searches" : ""
         } else if let detail = albumDetail {
             text = detail.tracks.isEmpty ? (detail.loading ? "Loading tracks…" : "No tracks in this album") : ""
         } else if let detail = artistDetail {
@@ -943,13 +1022,16 @@ final class PopoverViewController: NSViewController {
         searchField.textColor = PicoSpotTheme.primaryInk
         statusLabel.textColor = PicoSpotTheme.secondaryText
         searchDivider.needsDisplay = true
+        searchFilterBar.refreshAccessibilityAppearance()
         updateSearchFocusAppearance()
         updateToastAppearance()
         if let notice = activeBanner() {
             errorLabel.textColor = notice.style == .error ? .systemRed : PicoSpotTheme.secondaryText
         }
         tableView.enumerateAvailableRowViews { row, _ in
-            (row.view(atColumn: 0) as? TrackRowView)?.refreshAccessibilityAppearance()
+            let cell = row.view(atColumn: 0)
+            (cell as? TrackRowView)?.refreshAccessibilityAppearance()
+            (cell as? TopResultRowView)?.refreshAccessibilityAppearance()
         }
     }
 
@@ -1052,6 +1134,7 @@ final class PopoverViewController: NSViewController {
 
     func switchLibrary(to destination: LibraryDestination) {
         setActionsOpen(false)
+        isShowingRecentSearches = false
         clearSnapshot()
         clearHome()
         clearAlbum()
@@ -1118,16 +1201,22 @@ final class PopoverViewController: NSViewController {
         }
         searchTask?.cancel()
         searchTask = nil
+        searchPaginationTask?.cancel()
+        searchPaginationTask = nil
         searchLoadingDelayTask?.cancel()
         searchLoadingDelayTask = nil
         searchCache.removeAll()
         searchCacheOrder.removeAll()
+        activeSearchResult = nil
+        activeSearchFilter = .all
+        searchFilterBar.setSelectedFilter(.all)
         dataEpoch += 1
         for tracked in dataTasks {
             tracked.task.cancel()
         }
         dataTasks.removeAll()
         isSearching = false
+        isShowingRecentSearches = false
         isSearchingStatusVisible = false
         searchFailed = false
         scrollView.alphaValue = 1.0
@@ -1239,7 +1328,9 @@ final class PopoverViewController: NSViewController {
         nowPlaying.accent = accent
         // Update existing rows in place without restarting their thumbnail requests.
         tableView.enumerateAvailableRowViews { row, _ in
-            (row.view(atColumn: 0) as? TrackRowView)?.updatePlaybackAccent(accent)
+            let cell = row.view(atColumn: 0)
+            (cell as? TrackRowView)?.updatePlaybackAccent(accent)
+            (cell as? TopResultRowView)?.updatePlaybackAccent(accent)
         }
     }
 
@@ -1432,9 +1523,13 @@ final class PopoverViewController: NSViewController {
             rows = lastSearchRows
             tableView.reloadData()
             selectedFirstIfNeeded()
-            if lastSearchRows.isEmpty, !currentSearchQuery.isEmpty {
+            if lastSearchRows.isEmpty, !currentSearchQuery.isEmpty, activeSearchResult == nil {
                 scheduleSearch(query: currentSearchQuery, debounce: false)
             }
+        } else if isShowingRecentSearches {
+            rows = buildRecentSearchRows()
+            tableView.reloadData()
+            selectedFirstIfNeeded()
         } else if let detail = albumDetail {
             rows = [.back(detail.album.name)] + trackRows(detail.tracks, context: detail.album.spotifyURI)
             tableView.reloadData()
@@ -1892,7 +1987,12 @@ final class PopoverViewController: NSViewController {
     }
 
     private func loadMoreForCurrentViewIfNeeded(row: Int) {
-        guard !isSearching, row >= rows.count - 6 else { return }
+        if isSearching {
+            guard row >= rows.count - 4 else { return }
+            loadMoreSearchResultsIfNeeded()
+            return
+        }
+        guard !isShowingRecentSearches, row >= rows.count - 6 else { return }
         if albumDetail != nil {
             loadAlbumTracks()
             return
@@ -1921,12 +2021,59 @@ final class PopoverViewController: NSViewController {
 
     private func updateSearchControlsVisibility() {
         let hasText = !searchField.stringValue.isEmpty
-        if clearEdge.isActive != hasText {
-            (hasText ? libraryEdge : clearEdge).isActive = false
-            (hasText ? clearEdge : libraryEdge).isActive = true
-        }
+        let showRecentButton = !hasText && !recentSearchesStore.items.isEmpty
+        libraryEdge.isActive = !hasText && !showRecentButton
+        recentEdge.isActive = showRecentButton
+        clearEdge.isActive = hasText
         libraryButton.isHidden = hasText
+        recentSearchesButton.isHidden = !showRecentButton
+        recentSearchesButton.normalTint = isShowingRecentSearches ? PicoSpotTheme.primaryInk : PicoSpotTheme.secondaryText
         clearSearchButton.isHidden = !hasText
+
+        let showFilterBar = isSearching
+        if searchFilterBar.isHidden == showFilterBar {
+            searchFilterBar.isHidden = !showFilterBar
+            searchFilterHeightConstraint?.constant = showFilterBar ? SearchFilterBarView.height : 0
+            if isViewLoaded {
+                view.layoutSubtreeIfNeeded()
+            }
+        }
+    }
+
+    @objc private func toggleRecentSearchesPressed() {
+        guard !recentSearchesStore.items.isEmpty else {
+            isShowingRecentSearches = false
+            refreshCurrentView()
+            return
+        }
+        isShowingRecentSearches.toggle()
+        refreshCurrentView()
+        focusSearch()
+    }
+
+    private func buildRecentSearchRows() -> [Row] {
+        let items = recentSearchesStore.items
+        guard !items.isEmpty else { return [] }
+        return [.header("Recent searches", action: .clearRecents)] + items.map { .recent($0) }
+    }
+
+    private func recordRecentSearch(_ item: RecentSearchItem) {
+        recentSearchesStore.record(item)
+        updateSearchControlsVisibility()
+    }
+
+    private func removeRecentSearch(_ item: RecentSearchItem) {
+        recentSearchesStore.remove(item)
+        if recentSearchesStore.items.isEmpty {
+            isShowingRecentSearches = false
+        }
+        refreshCurrentView()
+    }
+
+    private func clearAllRecentSearches() {
+        recentSearchesStore.removeAll()
+        isShowingRecentSearches = false
+        refreshCurrentView()
     }
 
     @objc private func clearSearchPressed() {
@@ -1934,18 +2081,38 @@ final class PopoverViewController: NSViewController {
         focusSearch()
     }
 
+    private func selectSearchFilter(_ filter: SearchFilter) {
+        guard isSearching else { return }
+        searchPaginationTask?.cancel()
+        searchPaginationTask = nil
+        activeSearchFilter = filter
+        searchFilterBar.setSelectedFilter(filter)
+        guard let result = activeSearchResult else {
+            updateStatusLabel()
+            return
+        }
+        let newRows = buildSearchRows(result, filter: filter)
+        applySearchRows(newRows, query: currentSearchQuery)
+    }
+
     private func scheduleSearch(query: String, debounce: Bool = true) {
         cancelArtistLookup()
         searchTask?.cancel()
         searchTask = nil
+        searchPaginationTask?.cancel()
+        searchPaginationTask = nil
         searchLoadingDelayTask?.cancel()
         searchLoadingDelayTask = nil
+        isShowingRecentSearches = false
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         currentSearchQuery = trimmed
         guard !trimmed.isEmpty else {
             isSearching = false
             isSearchingStatusVisible = false
             searchFailed = false
+            activeSearchResult = nil
+            activeSearchFilter = .all
+            searchFilterBar.setSelectedFilter(.all)
             lastSearchRows = []
             scrollView.alphaValue = 1.0
             refreshCurrentView()
@@ -1953,14 +2120,16 @@ final class PopoverViewController: NSViewController {
         }
         isSearching = true
         searchFailed = false
+        updateSearchControlsVisibility()
         let cacheKey = Self.normalizedSearchKey(trimmed)
 
-        if let cached = cachedSearchRows(for: cacheKey) {
+        if let cached = cachedSearchResult(for: cacheKey) {
             isSearchingStatusVisible = false
             searchTask = nil
             scrollView.alphaValue = 1.0
             showError("")
-            applySearchRows(cached, query: trimmed)
+            activeSearchResult = cached
+            applySearchRows(buildSearchRows(cached, filter: activeSearchFilter), query: trimmed)
             return
         }
 
@@ -2025,6 +2194,89 @@ final class PopoverViewController: NSViewController {
         updateStatusLabel()
     }
 
+    private func loadMoreSearchResultsIfNeeded() {
+        guard isSearching,
+              searchTask == nil,
+              searchPaginationTask == nil,
+              let type = activeSearchFilter.searchType,
+              let result = activeSearchResult else { return }
+
+        let nextOffset: Int?
+        switch activeSearchFilter {
+        case .all: nextOffset = nil
+        case .songs: nextOffset = result.tracksNextOffset
+        case .artists: nextOffset = result.artistsNextOffset
+        case .albums: nextOffset = result.albumsNextOffset
+        case .playlists: nextOffset = result.playlistsNextOffset
+        }
+        guard let offset = nextOffset else { return }
+
+        let query = result.query
+        let filter = activeSearchFilter
+        let api = self.api
+        searchPaginationTask = Task { [weak self] in
+            do {
+                let page = try await api.search(query: query, type: type, offset: offset)
+                guard !Task.isCancelled, let self else { return }
+                self.searchPaginationTask = nil
+                guard self.isSearching,
+                      Self.normalizedSearchKey(self.currentSearchQuery) == Self.normalizedSearchKey(query),
+                      var current = self.activeSearchResult else { return }
+
+                switch filter {
+                case .songs:
+                    let incoming = page.trackItems
+                    for item in incoming where !current.tracks.contains(where: { Self.matches($0, item) }) {
+                        current.tracks.append(item)
+                    }
+                    let raw = page.tracks?.rawItemCount ?? 0
+                    current.tracksNextOffset = (page.tracks?.next == nil || raw == 0) ? nil : offset + raw
+                case .artists:
+                    let incoming = page.artistItems
+                    for item in incoming where !current.artists.contains(where: { Self.matches($0, item) }) {
+                        current.artists.append(item)
+                    }
+                    let raw = page.artists?.rawItemCount ?? 0
+                    current.artistsNextOffset = (page.artists?.next == nil || raw == 0) ? nil : offset + raw
+                case .albums:
+                    let incoming = page.albumItems
+                    for item in incoming where !current.albums.contains(where: { Self.matches($0, item) }) {
+                        current.albums.append(item)
+                    }
+                    let raw = page.albums?.rawItemCount ?? 0
+                    current.albumsNextOffset = (page.albums?.next == nil || raw == 0) ? nil : offset + raw
+                case .playlists:
+                    let incoming = page.playlistItems
+                    for item in incoming where !current.playlists.contains(where: { $0.id == item.id || $0.spotifyURI == item.spotifyURI }) {
+                        current.playlists.append(item)
+                    }
+                    let raw = page.playlists?.rawItemCount ?? 0
+                    current.playlistsNextOffset = (page.playlists?.next == nil || raw == 0) ? nil : offset + raw
+                case .all:
+                    break
+                }
+
+                self.activeSearchResult = current
+                self.storeSearchResult(current, for: Self.normalizedSearchKey(query))
+                if self.activeSearchFilter == filter {
+                    let previous = self.tableView.selectedRow
+                    let scrollOrigin = self.scrollView.contentView.bounds.origin
+                    let updatedRows = self.buildSearchRows(current, filter: filter)
+                    self.lastSearchRows = updatedRows
+                    self.rows = updatedRows
+                    self.tableView.reloadData()
+                    self.restoreSelectionOrFirst(previous)
+                    self.scrollView.contentView.scroll(to: scrollOrigin)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.searchPaginationTask = nil
+            }
+        }
+    }
+
     private static func normalizedSearchKey(_ query: String) -> String {
         query
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2033,15 +2285,15 @@ final class PopoverViewController: NSViewController {
             .joined(separator: " ")
     }
 
-    private func cachedSearchRows(for key: String) -> [Row]? {
-        guard let rows = searchCache[key] else { return nil }
+    private func cachedSearchResult(for key: String) -> SearchSessionResult? {
+        guard let result = searchCache[key] else { return nil }
         searchCacheOrder.removeAll { $0 == key }
         searchCacheOrder.append(key)
-        return rows
+        return result
     }
 
-    private func storeSearchRows(_ rows: [Row], for key: String) {
-        searchCache[key] = rows
+    private func storeSearchResult(_ result: SearchSessionResult, for key: String) {
+        searchCache[key] = result
         searchCacheOrder.removeAll { $0 == key }
         searchCacheOrder.append(key)
         while searchCacheOrder.count > searchCacheLimit {
@@ -2059,6 +2311,22 @@ final class PopoverViewController: NSViewController {
         return 0
     }
 
+    private static func trackMatchScore(track: SpotifyTrack, normalizedQuery: String) -> Int {
+        let base = searchMatchScore(name: track.name, normalizedQuery: normalizedQuery)
+        let tokens = normalizedQuery.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard tokens.count >= 2 else { return base }
+        let trackLower = track.name.lowercased()
+        let artistLower = track.artistNames.lowercased()
+        guard !artistLower.isEmpty else { return base }
+        let combined = "\(artistLower) \(trackLower)"
+        let hasTrackOnlyToken = tokens.contains { trackLower.contains($0) && !artistLower.contains($0) }
+        let hasArtistOnlyToken = tokens.contains { artistLower.contains($0) && !trackLower.contains($0) }
+        if hasTrackOnlyToken && hasArtistOnlyToken && tokens.allSatisfy({ combined.contains($0) }) {
+            return max(base, 4)
+        }
+        return base
+    }
+
     private static func pickTopResult(
         tracks: [SpotifyTrack],
         artists: [SpotifyArtist],
@@ -2067,9 +2335,9 @@ final class PopoverViewController: NSViewController {
     ) -> SearchTopResult? {
         // Equal scores use Spotify-like priority: matching names prefer
         // Artist > Album > Track; all-zero fallback prefers Track > Artist > Album.
+        // Combined "artist + song" queries score 4 so the matching track wins.
         var best: (score: Int, priority: Int, result: SearchTopResult)?
-        func consider(_ name: String, matchPriority: Int, missPriority: Int, result: SearchTopResult) {
-            let score = searchMatchScore(name: name, normalizedQuery: normalizedQuery)
+        func consider(score: Int, matchPriority: Int, missPriority: Int, result: SearchTopResult) {
             let priority = score >= 1 ? matchPriority : missPriority
             if let current = best {
                 if score > current.score || (score == current.score && priority > current.priority) {
@@ -2080,20 +2348,48 @@ final class PopoverViewController: NSViewController {
             }
         }
         if let track = tracks.first {
-            consider(track.name, matchPriority: 1, missPriority: 3, result: .track(track))
+            consider(
+                score: trackMatchScore(track: track, normalizedQuery: normalizedQuery),
+                matchPriority: 1,
+                missPriority: 3,
+                result: .track(track)
+            )
         }
         if let artist = artists.first {
-            consider(artist.name, matchPriority: 3, missPriority: 2, result: .artist(artist))
+            consider(
+                score: searchMatchScore(name: artist.name, normalizedQuery: normalizedQuery),
+                matchPriority: 3,
+                missPriority: 2,
+                result: .artist(artist)
+            )
         }
         if let album = albums.first {
-            consider(album.name, matchPriority: 2, missPriority: 1, result: .album(album))
+            consider(
+                score: searchMatchScore(name: album.name, normalizedQuery: normalizedQuery),
+                matchPriority: 2,
+                missPriority: 1,
+                result: .album(album)
+            )
         }
         return best?.result
     }
 
     private func applySearchResults(_ results: SpotifySearchResponse, query: String) {
-        let newRows = buildSearchRows(results, query: query)
-        storeSearchRows(newRows, for: Self.normalizedSearchKey(query))
+        let sessionResult = SearchSessionResult(
+            query: query,
+            bestMatch: results.bestMatch,
+            tracks: results.trackItems,
+            tracksNextOffset: (results.tracks?.next == nil || (results.tracks?.rawItemCount ?? 0) == 0) ? nil : results.tracks?.rawItemCount,
+            artists: results.artistItems,
+            artistsNextOffset: (results.artists?.next == nil || (results.artists?.rawItemCount ?? 0) == 0) ? nil : results.artists?.rawItemCount,
+            albums: results.albumItems,
+            albumsNextOffset: (results.albums?.next == nil || (results.albums?.rawItemCount ?? 0) == 0) ? nil : results.albums?.rawItemCount,
+            playlists: results.playlistItems,
+            playlistsNextOffset: (results.playlists?.next == nil || (results.playlists?.rawItemCount ?? 0) == 0) ? nil : results.playlists?.rawItemCount
+        )
+        activeSearchResult = sessionResult
+        storeSearchResult(sessionResult, for: Self.normalizedSearchKey(query))
+        let newRows = buildSearchRows(sessionResult, filter: activeSearchFilter)
         applySearchRows(newRows, query: query)
     }
 
@@ -2127,16 +2423,29 @@ final class PopoverViewController: NSViewController {
         )
     }
 
-    private func buildSearchRows(_ results: SpotifySearchResponse, query: String) -> [Row] {
-        let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let tracks = results.trackItems
-        let artists = results.artistItems
-        let albums = results.albumItems
-        let playlists = results.playlistItems
+    private func buildSearchRows(_ result: SearchSessionResult, filter: SearchFilter) -> [Row] {
+        switch filter {
+        case .songs:
+            return result.tracks.map { .track($0, contextURI: nil) }
+        case .artists:
+            return result.artists.map { .artist($0) }
+        case .albums:
+            return result.albums.map { .album($0) }
+        case .playlists:
+            return result.playlists.map { .playlist($0) }
+        case .all:
+            break
+        }
 
-        let usedBestMatch = results.bestMatch != nil
+        let normalizedQuery = result.query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tracks = result.tracks
+        let artists = result.artists
+        let albums = result.albums
+        let playlists = result.playlists
+
+        let usedBestMatch = result.bestMatch != nil
         let top: SearchTopResult?
-        if let bestMatch = results.bestMatch {
+        if let bestMatch = result.bestMatch {
             switch bestMatch {
             case .track(let track):
                 top = .track(track)
@@ -2190,26 +2499,30 @@ final class PopoverViewController: NSViewController {
         var newRows: [Row] = []
         if let top {
             newRows.append(.header("Top Result"))
-            newRows.append(top.row)
+            newRows.append(.topResult(top))
         }
         let songRows = remainingTracks.prefix(5)
         if !songRows.isEmpty {
-            newRows.append(.header("Songs"))
+            let hasMore = remainingTracks.count > 5 || result.tracksNextOffset != nil
+            newRows.append(.header("Songs", action: hasMore ? .seeAll(.songs) : nil))
             newRows.append(contentsOf: songRows.map { .track($0, contextURI: nil) })
         }
         let artistRows = remainingArtists.prefix(3)
         if !artistRows.isEmpty {
-            newRows.append(.header("Artists"))
+            let hasMore = remainingArtists.count > 3 || result.artistsNextOffset != nil
+            newRows.append(.header("Artists", action: hasMore ? .seeAll(.artists) : nil))
             newRows.append(contentsOf: artistRows.map { .artist($0) })
         }
         let albumRows = remainingAlbums.prefix(4)
         if !albumRows.isEmpty {
-            newRows.append(.header("Albums"))
+            let hasMore = remainingAlbums.count > 4 || result.albumsNextOffset != nil
+            newRows.append(.header("Albums", action: hasMore ? .seeAll(.albums) : nil))
             newRows.append(contentsOf: albumRows.map { .album($0) })
         }
         let playlistRows = remainingPlaylists.prefix(4)
         if !playlistRows.isEmpty {
-            newRows.append(.header("Playlists"))
+            let hasMore = remainingPlaylists.count > 4 || result.playlistsNextOffset != nil
+            newRows.append(.header("Playlists", action: hasMore ? .seeAll(.playlists) : nil))
             newRows.append(contentsOf: playlistRows.map { .playlist($0) })
         }
         return newRows
@@ -2237,11 +2550,16 @@ final class PopoverViewController: NSViewController {
         cancelArtistLookup()
         searchTask?.cancel()
         searchTask = nil
+        searchPaginationTask?.cancel()
+        searchPaginationTask = nil
         searchLoadingDelayTask?.cancel()
         searchLoadingDelayTask = nil
         isSearching = false
         isSearchingStatusVisible = false
         searchFailed = false
+        activeSearchResult = nil
+        activeSearchFilter = .all
+        searchFilterBar.setSelectedFilter(.all)
         scrollView.alphaValue = 1.0
         currentSearchQuery = ""
         searchField.stringValue = ""
@@ -2250,15 +2568,26 @@ final class PopoverViewController: NSViewController {
         refreshCurrentView()
     }
 
+    private func captureReturnSearch() -> ReturnSearchState {
+        ReturnSearchState(
+            query: currentSearchQuery,
+            filter: activeSearchFilter,
+            result: activeSearchResult,
+            rows: lastSearchRows,
+            selection: tableView.selectedRow
+        )
+    }
+
     private func enterAlbum(_ album: SpotifyAlbum) {
         guard let id = album.id ?? album.spotifyURI?.components(separatedBy: ":").last, !id.isEmpty else { return }
         cancelArtistLookup()
         clearAlbum()
         if isSearching {
-            returnSearch = (currentSearchQuery, lastSearchRows, tableView.selectedRow)
+            returnSearch = captureReturnSearch()
         } else if artistDetail == nil {
             returnSearch = nil
         }
+        isShowingRecentSearches = false
         albumDetail = AlbumDetail(album: album, id: id)
         clearSearch()
     }
@@ -2331,10 +2660,11 @@ final class PopoverViewController: NSViewController {
         clearArtist()
         clearAlbum()
         if isSearching {
-            returnSearch = (currentSearchQuery, lastSearchRows, tableView.selectedRow)
+            returnSearch = captureReturnSearch()
         } else {
             returnSearch = nil
         }
+        isShowingRecentSearches = false
         artistDetail = ArtistDetail(artist: artist, id: rawID)
         clearSearch()
     }
@@ -2493,9 +2823,13 @@ final class PopoverViewController: NSViewController {
         refreshCurrentView()
     }
 
-    private func restoreSearch(_ previous: (query: String, rows: [Row], selection: Int)) {
+    private func restoreSearch(_ previous: ReturnSearchState) {
         isSearching = true
+        isShowingRecentSearches = false
         currentSearchQuery = previous.query
+        activeSearchFilter = previous.filter
+        searchFilterBar.setSelectedFilter(previous.filter)
+        activeSearchResult = previous.result
         searchField.stringValue = previous.query
         lastSearchRows = previous.rows
         refreshCurrentView()
@@ -2508,10 +2842,11 @@ final class PopoverViewController: NSViewController {
         clearSnapshot()
         cancelArtistLookup()
         if isSearching {
-            returnSearch = (currentSearchQuery, lastSearchRows, tableView.selectedRow)
+            returnSearch = captureReturnSearch()
         } else {
             returnSearch = nil
         }
+        isShowingRecentSearches = false
         playlistDetail = PlaylistDetail(
             playlist: playlist,
             tracks: [],
@@ -2613,16 +2948,33 @@ final class PopoverViewController: NSViewController {
         return uris
     }
 
+    private static func trackFromRow(_ row: Row) -> (track: SpotifyTrack, contextURI: String?)? {
+        switch row {
+        case .track(let track, let contextURI):
+            return (track, contextURI)
+        case .topResult(.track(let track)):
+            return (track, nil)
+        case .recent(.track(let track)):
+            return (track, nil)
+        default:
+            return nil
+        }
+    }
+
     private func trackIndex(forRow row: Int) -> Int? {
-        guard rows.indices.contains(row), case .track = rows[row] else { return nil }
+        guard rows.indices.contains(row), Self.trackFromRow(rows[row]) != nil else { return nil }
         return rows[..<row].reduce(0) { count, candidate in
-            if case .track = candidate { return count + 1 }
-            return count
+            Self.trackFromRow(candidate) != nil ? count + 1 : count
         }
     }
 
     private func playRow(_ row: Int) {
-        guard rows.indices.contains(row), case .track(let track, let contextURI) = rows[row] else { return }
+        guard rows.indices.contains(row), let entry = Self.trackFromRow(rows[row]) else { return }
+        let track = entry.track
+        let contextURI = entry.contextURI
+        if isSearching || isShowingRecentSearches {
+            recordRecentSearch(.track(track))
+        }
         nowPlaying.setPlaybackState(.loading)
         let onFailure: () -> Void = { [weak self] in
             self?.revertOptimisticPlaybackState()
@@ -2632,7 +2984,7 @@ final class PopoverViewController: NSViewController {
             return
         }
         let index = trackIndex(forRow: row) ?? 0
-        if !isSearching, albumDetail == nil, artistDetail == nil, playlistDetail == nil, libraryDestination == .liked {
+        if !isSearching, !isShowingRecentSearches, albumDetail == nil, artistDetail == nil, playlistDetail == nil, libraryDestination == .liked {
             let fallbackURIs = shuffleOn
                 ? Self.wrappedFallbackURIs(from: likedTracks, startingAt: index)
                 : Self.continuationURIs(from: likedTracks, startingAt: index)
@@ -2646,11 +2998,8 @@ final class PopoverViewController: NSViewController {
             return
         }
         let tracks: [SpotifyTrack]
-        if isSearching {
-            tracks = rows.compactMap { entry -> SpotifyTrack? in
-                guard case .track(let track, _) = entry else { return nil }
-                return track
-            }
+        if isSearching || isShowingRecentSearches {
+            tracks = rows.compactMap { Self.trackFromRow($0)?.track }
         } else if let detail = albumDetail {
             tracks = detail.tracks
         } else if let detail = artistDetail {
@@ -2681,14 +3030,41 @@ final class PopoverViewController: NSViewController {
             exitDetail()
         case .likedSongs:
             switchLibrary(to: .liked)
+        case .topResult(let top):
+            recordRecentSearch(top.recentItem)
+            switch top {
+            case .track:
+                playRow(row)
+            case .artist(let artist):
+                enterArtist(artist)
+            case .album(let album):
+                enterAlbum(album)
+            case .playlist(let playlist):
+                enterPlaylist(playlist)
+            }
         case .track:
             playRow(row)
         case .album(let album):
+            if isSearching { recordRecentSearch(.album(album)) }
             enterAlbum(album)
         case .artist(let artist):
+            if isSearching { recordRecentSearch(.artist(artist)) }
             enterArtist(artist)
         case .playlist(let playlist):
+            if isSearching { recordRecentSearch(.playlist(playlist)) }
             enterPlaylist(playlist)
+        case .recent(let item):
+            recordRecentSearch(item)
+            switch item {
+            case .track:
+                playRow(row)
+            case .artist(let artist):
+                enterArtist(artist)
+            case .album(let album):
+                enterAlbum(album)
+            case .playlist(let playlist):
+                enterPlaylist(playlist)
+            }
         }
     }
 
@@ -2892,16 +3268,37 @@ final class PopoverViewController: NSViewController {
     func debugDeviceMenu(devices: [SpotifyDevice]) -> NSMenu { makeDeviceMenu(devices: devices) }
     func debugLoadMoreForCurrentViewIfNeeded(row: Int) { loadMoreForCurrentViewIfNeeded(row: row) }
 
+    var debugActiveSearchFilter: SearchFilter { activeSearchFilter }
+    var debugIsFilterBarVisible: Bool { !searchFilterBar.isHidden }
+    var debugIsShowingRecentSearches: Bool { isShowingRecentSearches }
+    var debugRecentSearchCount: Int { recentSearchesStore.items.count }
+    func debugSelectSearchFilter(_ filter: SearchFilter) { selectSearchFilter(filter) }
+    func debugToggleRecentSearches() { toggleRecentSearchesPressed() }
+
     func debugRowTrailingText(at row: Int) -> String? {
         guard rows.indices.contains(row) else { return nil }
-        let view = self.tableView(self.tableView, viewFor: nil, row: row) as? TrackRowView
-        return view?.debugTrailingText
+        let view = self.tableView(self.tableView, viewFor: nil, row: row)
+        if let trackRow = view as? TrackRowView { return trackRow.debugTrailingText }
+        if let topRow = view as? TopResultRowView { return topRow.debugTrailingText }
+        return nil
     }
 
     func debugRowTitleText(at row: Int) -> String? {
         guard rows.indices.contains(row) else { return nil }
-        let view = self.tableView(self.tableView, viewFor: nil, row: row) as? TrackRowView
-        return view?.debugTitleText
+        let view = self.tableView(self.tableView, viewFor: nil, row: row)
+        if let trackRow = view as? TrackRowView { return trackRow.debugTitleText }
+        if let topRow = view as? TopResultRowView { return topRow.debugTitleText }
+        return nil
+    }
+
+    func debugTopResultView(at row: Int) -> TopResultRowView? {
+        guard rows.indices.contains(row) else { return nil }
+        return self.tableView(self.tableView, viewFor: nil, row: row) as? TopResultRowView
+    }
+
+    func debugTrackRowView(at row: Int) -> TrackRowView? {
+        guard rows.indices.contains(row) else { return nil }
+        return self.tableView(self.tableView, viewFor: nil, row: row) as? TrackRowView
     }
 
     func debugSetSearchText(_ text: String) {
@@ -2922,10 +3319,7 @@ final class PopoverViewController: NSViewController {
     }
 
     func debugRowTrackURIs() -> [String] {
-        rows.compactMap { row in
-            if case .track(let track, _) = row { return track.uri }
-            return nil
-        }
+        rows.compactMap { Self.trackFromRow($0)?.track.uri }
     }
 
     func debugRowAlbumIDs() -> [String] {
@@ -3011,6 +3405,17 @@ final class PopoverViewController: NSViewController {
             }
             return nil
         }
+        if modifiers == .option, isSearching, !isActionsOpen {
+            if event.keyCode == 123 { // Option+Left
+                let next = searchFilterBar.cycleFilter(by: -1)
+                selectSearchFilter(next)
+                return nil
+            } else if event.keyCode == 124 { // Option+Right
+                let next = searchFilterBar.cycleFilter(by: 1)
+                selectSearchFilter(next)
+                return nil
+            }
+        }
         guard modifiers.isEmpty else { return event }
 
         // Under Full Keyboard Access, let focused buttons and the seek scrubber
@@ -3071,9 +3476,12 @@ final class PopoverViewController: NSViewController {
                 return nil
             }
             return event
-        case 53: // escape (progressive: Actions -> Search -> Playlist/Artist detail -> Close)
+        case 53: // escape (progressive: Actions -> Search -> Recent Searches -> Playlist/Artist detail -> Close)
             if !searchField.stringValue.isEmpty || isSearching {
                 clearSearch()
+            } else if isShowingRecentSearches {
+                isShowingRecentSearches = false
+                refreshCurrentView()
             } else if albumDetail != nil || artistDetail != nil || playlistDetail != nil {
                 exitDetail()
             } else {
@@ -3099,6 +3507,22 @@ extension PopoverViewController: NSMenuDelegate {
         return menu
     }
 
+    private func toggleLike(for track: SpotifyTrack) {
+        if isTrackSaved(track) {
+            recordLikedState(uri: track.uri, saved: false)
+            actions.onUnlikeTrack(track) { [weak self] succeeded in
+                guard !succeeded else { return }
+                self?.revertLikedState(uri: track.uri, intendedSaved: false)
+            }
+        } else {
+            recordLikedState(uri: track.uri, saved: true)
+            actions.onLikeTrack(track) { [weak self] succeeded in
+                guard !succeeded else { return }
+                self?.revertLikedState(uri: track.uri, intendedSaved: true)
+            }
+        }
+    }
+
     private func populate(_ menu: NSMenu, row: Int) {
         menu.removeAllItems()
         guard isSelectableRow(row) else { return }
@@ -3111,8 +3535,32 @@ extension PopoverViewController: NSMenuDelegate {
             item.representedObject = perform
         }
 
-        let url: URL?
+        let recentRemoval: RecentSearchItem?
+        let canonicalRow: Row
         switch rows[row] {
+        case .topResult(let top):
+            recentRemoval = nil
+            switch top {
+            case .track(let track): canonicalRow = .track(track, contextURI: nil)
+            case .artist(let artist): canonicalRow = .artist(artist)
+            case .album(let album): canonicalRow = .album(album)
+            case .playlist(let playlist): canonicalRow = .playlist(playlist)
+            }
+        case .recent(let item):
+            recentRemoval = item
+            switch item {
+            case .track(let track): canonicalRow = .track(track, contextURI: nil)
+            case .artist(let artist): canonicalRow = .artist(artist)
+            case .album(let album): canonicalRow = .album(album)
+            case .playlist(let playlist): canonicalRow = .playlist(playlist)
+            }
+        default:
+            recentRemoval = nil
+            canonicalRow = rows[row]
+        }
+
+        let url: URL?
+        switch canonicalRow {
         case .track(let track, _):
             add("Play") { $0.playRow(row) }
             add("Add to Queue") { $0.actions.onAddToQueue(track) }
@@ -3174,7 +3622,7 @@ extension PopoverViewController: NSMenuDelegate {
         case .likedSongs:
             add("Open Liked Songs") { $0.switchLibrary(to: .liked) }
             url = nil
-        case .header, .back:
+        case .header, .back, .topResult, .recent:
             return
         }
         if let url {
@@ -3183,6 +3631,11 @@ extension PopoverViewController: NSMenuDelegate {
                 if NSPasteboard.general.setString(url.absoluteString, forType: .string) {
                     controller.showToast("Link copied", autoDismissSeconds: 1.8)
                 }
+            }
+        }
+        if let recentRemoval {
+            add("Remove from Recent Searches") { controller in
+                controller.removeRecentSearch(recentRemoval)
             }
         }
     }
@@ -3205,11 +3658,17 @@ extension PopoverViewController: NSTextFieldDelegate {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             searchTask?.cancel()
             searchTask = nil
+            searchPaginationTask?.cancel()
+            searchPaginationTask = nil
             searchLoadingDelayTask?.cancel()
             searchLoadingDelayTask = nil
             isSearching = false
+            isShowingRecentSearches = false
             isSearchingStatusVisible = false
             searchFailed = false
+            activeSearchResult = nil
+            activeSearchFilter = .all
+            searchFilterBar.setSelectedFilter(.all)
             scrollView.alphaValue = 1.0
             currentSearchQuery = ""
             lastSearchRows = []
@@ -3242,6 +3701,7 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
         switch rows[row] {
         case .header: return 26
         case .back: return 32
+        case .topResult: return TopResultRowView.rowHeight
         default: return TrackRowView.rowHeight
         }
     }
@@ -3268,7 +3728,7 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
         loadMoreForCurrentViewIfNeeded(row: row)
 
         switch rows[row] {
-        case .header(let title):
+        case .header(let title, let action):
             let identifier = NSUserInterfaceItemIdentifier("HeaderCell")
             let cell: HeaderCellView
             if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? HeaderCellView {
@@ -3277,46 +3737,192 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
                 cell = HeaderCellView(frame: .zero)
                 cell.identifier = identifier
             }
-            cell.configure(title: title)
+            switch action {
+            case .seeAll(let filter):
+                cell.configure(title: title, actionTitle: "See all") { [weak self] in
+                    self?.selectSearchFilter(filter)
+                }
+            case .clearRecents:
+                cell.configure(title: title, actionTitle: "Clear") { [weak self] in
+                    self?.clearAllRecentSearches()
+                }
+            case nil:
+                cell.configure(title: title)
+            }
             return cell
 
         case .back(let title):
             return makeRowView(title: title, style: .back)
         case .likedSongs:
             return makeRowView(title: "Liked Songs", subtitle: "Your library", style: .likedSongs)
+        case .topResult(let top):
+            return makeTopResultView(for: top, row: row)
         case .track(let track, _):
-            return makeRowView(
+            return makeTrackRowView(track: track)
+        case .album(let album):
+            return makeAlbumRowView(album: album)
+        case .artist(let artist):
+            return makeArtistRowView(artist: artist)
+        case .playlist(let playlist):
+            return makePlaylistRowView(playlist: playlist)
+        case .recent(let item):
+            return makeRecentRowView(item: item)
+        }
+    }
+
+    private func makeTopResultView(for top: SearchTopResult, row: Int) -> TopResultRowView {
+        let cell = tableView.makeView(withIdentifier: TopResultRowView.identifier, owner: self) as? TopResultRowView
+            ?? TopResultRowView(frame: .zero)
+        cell.identifier = TopResultRowView.identifier
+        switch top {
+        case .track(let track):
+            let isCurrent = currentTrack?.uri == track.uri
+            let onPlay: () -> Void = { [weak self] in
+                guard let self else { return }
+                if self.currentTrack?.uri == track.uri {
+                    self.actions.onPlayPause()
+                } else {
+                    self.playRow(row)
+                }
+            }
+            cell.configure(
                 title: track.name,
                 subtitle: track.artistNames,
-                style: .track(durationMs: track.durationMs, accent: currentTrack?.uri == track.uri ? nowPlaying.accent : nil,
-                              isPlaying: playbackState == .playing),
-                artworkURL: track.displayImageURL
+                kind: .track(accent: isCurrent ? nowPlaying.accent : nil, isPlaying: playbackState == .playing),
+                artworkURL: isPopoverVisible ? track.displayImageURL : nil,
+                cache: artworkCache,
+                onPlay: onPlay
+            )
+        case .artist(let artist):
+            let onPlay: (() -> Void)? = artist.spotifyURI.map { uri in
+                { [weak self] in
+                    self?.recordRecentSearch(.artist(artist))
+                    self?.actions.onPlayContext(uri)
+                }
+            }
+            cell.configure(
+                title: artist.name,
+                subtitle: "",
+                kind: .artist,
+                artworkURL: isPopoverVisible ? artist.displayImageURL : nil,
+                cache: artworkCache,
+                onPlay: onPlay
             )
         case .album(let album):
-            let artist = album.artistNames.isEmpty ? "Album" : album.artistNames
-            return makeRowView(title: album.name,
-                               subtitle: (isSearching || artistDetail == nil) ? artist : album.releaseYearAndType,
-                               style: .album, artworkURL: album.displayImageURL)
-        case .artist(let artist):
-            return makeRowView(title: artist.name, subtitle: "Artist", style: .artist, artworkURL: artist.displayImageURL)
+            let onPlay: (() -> Void)? = album.spotifyURI.map { uri in
+                { [weak self] in
+                    self?.recordRecentSearch(.album(album))
+                    self?.actions.onPlayContext(uri)
+                }
+            }
+            cell.configure(
+                title: album.name,
+                subtitle: album.artistNames,
+                kind: .album,
+                artworkURL: isPopoverVisible ? album.displayImageURL : nil,
+                cache: artworkCache,
+                onPlay: onPlay
+            )
         case .playlist(let playlist):
-            return makeRowView(title: playlist.name, style: .playlist(trackCount: playlist.tracks?.total),
-                               artworkURL: playlist.displayImageURL)
+            let subtitle = playlist.tracks?.total.map { $0 == 1 ? "1 track" : "\($0) tracks" } ?? ""
+            cell.configure(
+                title: playlist.name,
+                subtitle: subtitle,
+                kind: .playlist,
+                artworkURL: isPopoverVisible ? playlist.displayImageURL : nil,
+                cache: artworkCache,
+                onPlay: { [weak self] in
+                    self?.recordRecentSearch(.playlist(playlist))
+                    self?.actions.onPlayContext(playlist.spotifyURI)
+                }
+            )
+        }
+        return cell
+    }
+
+    private func makeTrackRowView(track: SpotifyTrack, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
+        let hover = TrackRowView.HoverActions(
+            isSaved: isTrackSaved(track),
+            onToggleLike: { [weak self] in self?.toggleLike(for: track) },
+            onAddToQueue: { [weak self] in self?.actions.onAddToQueue(track) },
+            onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
+        )
+        return makeRowView(
+            title: track.name,
+            subtitle: track.artistNames,
+            style: .track(durationMs: track.durationMs, accent: currentTrack?.uri == track.uri ? nowPlaying.accent : nil,
+                          isPlaying: playbackState == .playing),
+            artworkURL: track.displayImageURL,
+            hoverActions: hover
+        )
+    }
+
+    private func makeAlbumRowView(album: SpotifyAlbum, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
+        let artist = album.artistNames.isEmpty ? "Album" : album.artistNames
+        let hover = TrackRowView.HoverActions(
+            onQuickPlay: album.spotifyURI.map { uri in { [weak self] in self?.actions.onPlayContext(uri) } },
+            onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
+        )
+        return makeRowView(
+            title: album.name,
+            subtitle: (isSearching || isShowingRecentSearches || artistDetail == nil) ? artist : album.releaseYearAndType,
+            style: .album,
+            artworkURL: album.displayImageURL,
+            hoverActions: hover
+        )
+    }
+
+    private func makeArtistRowView(artist: SpotifyArtist, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
+        let hover = TrackRowView.HoverActions(
+            onQuickPlay: artist.spotifyURI.map { uri in { [weak self] in self?.actions.onPlayContext(uri) } },
+            onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
+        )
+        return makeRowView(
+            title: artist.name,
+            subtitle: "Artist",
+            style: .artist,
+            artworkURL: artist.displayImageURL,
+            hoverActions: hover
+        )
+    }
+
+    private func makePlaylistRowView(playlist: SpotifyPlaylist, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
+        let hover = TrackRowView.HoverActions(
+            onQuickPlay: { [weak self] in self?.actions.onPlayContext(playlist.spotifyURI) },
+            onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
+        )
+        return makeRowView(
+            title: playlist.name,
+            style: .playlist(trackCount: playlist.tracks?.total),
+            artworkURL: playlist.displayImageURL,
+            hoverActions: hover
+        )
+    }
+
+    private func makeRecentRowView(item: RecentSearchItem) -> TrackRowView {
+        switch item {
+        case .track(let track): return makeTrackRowView(track: track, removeRecent: item)
+        case .artist(let artist): return makeArtistRowView(artist: artist, removeRecent: item)
+        case .album(let album): return makeAlbumRowView(album: album, removeRecent: item)
+        case .playlist(let playlist): return makePlaylistRowView(playlist: playlist, removeRecent: item)
         }
     }
 
     private func makeRowView(title: String, subtitle: String = "", style: TrackRowView.Style,
-                             artworkURL: URL? = nil) -> TrackRowView {
+                             artworkURL: URL? = nil, hoverActions: TrackRowView.HoverActions = TrackRowView.HoverActions()) -> TrackRowView {
         let cell = tableView.makeView(withIdentifier: TrackRowView.identifier, owner: self) as? TrackRowView
             ?? TrackRowView(frame: .zero)
         cell.identifier = TrackRowView.identifier
         cell.configure(title: title, subtitle: subtitle, style: style,
-                       artworkURL: isPopoverVisible ? artworkURL : nil, cache: artworkCache)
+                       artworkURL: isPopoverVisible ? artworkURL : nil, cache: artworkCache,
+                       hoverActions: hoverActions)
         return cell
     }
 
     func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
-        (rowView.view(atColumn: 0) as? TrackRowView)?.resetContent()
+        let cell = rowView.view(atColumn: 0)
+        (cell as? TrackRowView)?.resetContent()
+        (cell as? TopResultRowView)?.resetContent()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -3330,9 +3936,14 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
             return
         }
         switch rows[index] {
-        case .track: nowPlaying.setPrimaryAction("Play")
-        case .artist, .playlist, .album, .likedSongs: nowPlaying.setPrimaryAction("Open")
-        case .back, .header: nowPlaying.setPrimaryAction(nil)
+        case .track, .topResult(.track), .recent(.track):
+            nowPlaying.setPrimaryAction("Play")
+        case .artist, .playlist, .album, .likedSongs,
+             .topResult(.artist), .topResult(.album), .topResult(.playlist),
+             .recent(.artist), .recent(.album), .recent(.playlist):
+            nowPlaying.setPrimaryAction("Open")
+        case .back, .header:
+            nowPlaying.setPrimaryAction(nil)
         }
     }
 }
@@ -3456,16 +4067,31 @@ private final class LibrarySelectorButton: NSView {
 @MainActor
 private final class HeaderCellView: NSTableCellView {
     private let label = NSTextField(labelWithString: "")
+    private let actionButton = NSButton(title: "", target: nil, action: nil)
+    private var onAction: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         label.font = .systemFont(ofSize: 11, weight: .medium)
         label.textColor = PicoSpotTheme.tertiaryText
         label.translatesAutoresizingMaskIntoConstraints = false
+
+        actionButton.isBordered = false
+        actionButton.bezelStyle = .inline
+        actionButton.font = .systemFont(ofSize: 11, weight: .medium)
+        actionButton.contentTintColor = PicoSpotTheme.secondaryText
+        actionButton.target = self
+        actionButton.action = #selector(actionPressed)
+        actionButton.isHidden = true
+        actionButton.translatesAutoresizingMaskIntoConstraints = false
+
         addSubview(label)
+        addSubview(actionButton)
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            actionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
     }
 
@@ -3473,7 +4099,19 @@ private final class HeaderCellView: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(title: String) {
+    func configure(title: String, actionTitle: String? = nil, onAction: (() -> Void)? = nil) {
         label.stringValue = title
+        self.onAction = onAction
+        if let actionTitle, onAction != nil {
+            actionButton.title = actionTitle
+            actionButton.isHidden = false
+        } else {
+            actionButton.title = ""
+            actionButton.isHidden = true
+        }
+    }
+
+    @objc private func actionPressed() {
+        onAction?()
     }
 }

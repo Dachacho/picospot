@@ -120,6 +120,13 @@ final class SpotifyWebAPIClient: Sendable {
 
     // MARK: Endpoint URL builders (also unit-tested)
 
+    enum SearchType: String, CaseIterable, Sendable {
+        case track
+        case artist
+        case album
+        case playlist
+    }
+
     static func searchURL(query: String, baseURL: URL = baseURL) -> URL? {
         var components = URLComponents(url: baseURL.appendingPathComponent("v1/search"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
@@ -131,6 +138,21 @@ final class SpotifyWebAPIClient: Sendable {
         ]
         // URLComponents leaves literal `+` unencoded in query strings, but servers
         // decode raw `+` as a space. Encode it explicitly as `%2B` (e.g. `C++`).
+        if let encodedQuery = components?.percentEncodedQuery {
+            components?.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components?.url
+    }
+
+    static func searchURL(query: String, type: SearchType, offset: Int = 0, baseURL: URL = baseURL) -> URL? {
+        var components = URLComponents(url: baseURL.appendingPathComponent("v1/search"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "type", value: type.rawValue),
+            // 2026 Personal Tier returns at most 10 items per type. Always request 10.
+            URLQueryItem(name: "limit", value: "10"),
+            URLQueryItem(name: "offset", value: String(max(0, offset))),
+        ]
         if let encodedQuery = components?.percentEncodedQuery {
             components?.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
         }
@@ -374,6 +396,14 @@ final class SpotifyWebAPIClient: Sendable {
 
     func search(query: String) async throws -> SpotifySearchResponse {
         guard let url = Self.searchURL(query: query, baseURL: baseURL) else {
+            throw SpotifyAPIError.invalidURL
+        }
+        let data = try await execute(makeRequest(url: url, method: "GET"))
+        return try Self.decode(SpotifySearchResponse.self, from: data)
+    }
+
+    func search(query: String, type: SearchType, offset: Int = 0) async throws -> SpotifySearchResponse {
+        guard let url = Self.searchURL(query: query, type: type, offset: offset, baseURL: baseURL) else {
             throw SpotifyAPIError.invalidURL
         }
         let data = try await execute(makeRequest(url: url, method: "GET"))

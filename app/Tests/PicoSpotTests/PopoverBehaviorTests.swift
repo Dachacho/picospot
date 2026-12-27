@@ -150,6 +150,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
             api: api,
             artworkCache: cache,
             actions: actions,
+            recentSearchesStore: RecentSearchesStore(fileURL: nil),
             searchDebounceInterval: .zero,
             progressTimerInterval: 0.02
         )
@@ -3383,7 +3384,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
 
         var playedURIs: [String]?
         let (vc, session) = makeController(configure: { actions in
-            actions.onPlayTrack = { _, _, uris, _ in playedURIs = uris }
+            actions.onPlayTrack = { _, _, uris, _, _ in playedURIs = uris }
         })
         defer {
             vc.handlePopoverClosed()
@@ -3497,5 +3498,213 @@ private final class PopoverTestCounter: @unchecked Sendable {
         vc.handlePopoverWillShow()
         try await waitUntil { vc.debugBannerText == "Sign in again to allow access to Home." }
         #expect(!vc.debugBannerIsError)
+    }
+
+    // MARK: Spotify-style search redesign
+
+    @Test func categorySearchURLBuilderEnforcesLimitTenAndEncodesPlus() throws {
+        let url = try #require(SpotifyWebAPIClient.searchURL(query: "C++ Mix", type: .track, offset: 10))
+        let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(items["type"] == "track")
+        #expect(items["limit"] == "10")
+        #expect(items["offset"] == "10")
+        #expect(components.percentEncodedQuery?.contains("C%2B%2B") == true)
+    }
+
+    @Test func recentSearchesStoreDeduplicatesCapsAndPersists() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("picospot-recent-\(UUID().uuidString)")
+        let file = dir.appendingPathComponent("recent_searches.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = RecentSearchesStore(fileURL: file, maxItems: 3)
+        let a1 = RecentSearchItem.artist(SpotifyArtist(id: "ar1", uri: "spotify:artist:ar1", name: "Daft Punk", images: nil))
+        let a2 = RecentSearchItem.artist(SpotifyArtist(id: "ar2", uri: "spotify:artist:ar2", name: "Justice", images: nil))
+        let a3 = RecentSearchItem.artist(SpotifyArtist(id: "ar3", uri: "spotify:artist:ar3", name: "Kavinsky", images: nil))
+        let a4 = RecentSearchItem.artist(SpotifyArtist(id: "ar4", uri: "spotify:artist:ar4", name: "Air", images: nil))
+
+        store.record(a1)
+        store.record(a2)
+        store.record(a3)
+        store.record(a1) // promoted to top, not duplicated
+        #expect(store.items == [a1, a3, a2])
+
+        store.record(a4) // evicts oldest (a2)
+        #expect(store.items == [a4, a1, a3])
+
+        // Reload from disk.
+        let reloaded = RecentSearchesStore(fileURL: file, maxItems: 3)
+        #expect(reloaded.items == [a4, a1, a3])
+
+        reloaded.remove(a1)
+        #expect(reloaded.items == [a4, a3])
+
+        reloaded.removeAll()
+        #expect(reloaded.items.isEmpty)
+    }
+
+    @Test func searchFilterPillsUnlockAllTenResultsPaginateAndRestoreOnBack() async throws {
+        let searchCalls = PopoverTestCounter()
+        let firstTenTracks = (1...10).map {
+            #"{"id":"t\#($0)","uri":"spotify:track:t\#($0)","name":"Track \#($0)","duration_ms":1000,"artists":[{"name":"Daft Punk"}]}"#
+        }.joined(separator: ",")
+        let nextTwoTracks = (11...12).map {
+            #"{"id":"t\#($0)","uri":"spotify:track:t\#($0)","name":"Track \#($0)","duration_ms":1000,"artists":[{"name":"Daft Punk"}]}"#
+        }.joined(separator: ",")
+
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/search" {
+                searchCalls.increment()
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let offset = items.first(where: { $0.name == "offset" })?.value
+                let type = items.first(where: { $0.name == "type" })?.value
+                if type == "track", offset == "10" {
+                    return (response, Data(#"{"tracks":{"items":[\#(nextTwoTracks)],"next":null}}"#.utf8))
+                }
+                let body = #"""
+                {
+                  "tracks":{"items":[\#(firstTenTracks)],"next":"https://api.spotify.com/v1/search?offset=10"},
+                  "artists":{"items":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"}],"next":null},
+                  "albums":{"items":[{"id":"al1","uri":"spotify:album:al1","name":"Discovery","artists":[{"name":"Daft Punk"}]}],"next":null},
+                  "playlists":{"items":[],"next":null}
+                }
+                """#
+                return (response, Data(body.utf8))
+            }
+            if url.path == "/v1/albums/al1/tracks" {
+                return (response, Data(#"{"items":[{"id":"a1","uri":"spotify:track:a1","name":"One More Time","duration_ms":1000}],"next":null}"#.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        #expect(!vc.debugIsFilterBarVisible)
+        vc.debugSetSearchText("daft punk")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount > 0 }
+        #expect(vc.debugIsFilterBarVisible)
+        #expect(vc.debugActiveSearchFilter == .all)
+        #expect(searchCalls.count == 1)
+
+        // Switching to Songs pill shows all 10 tracks instantly with zero network calls.
+        vc.debugSelectSearchFilter(.songs)
+        #expect(vc.debugActiveSearchFilter == .songs)
+        #expect(vc.debugRowTrackURIs().count == 10)
+        #expect(searchCalls.count == 1)
+
+        // Scrolling near bottom paginates via offset=10 and appends tracks 11..12.
+        vc.debugLoadMoreForCurrentViewIfNeeded(row: 8)
+        try await waitUntil { vc.debugRowTrackURIs().count == 12 }
+        #expect(searchCalls.count == 2)
+
+        // Option+Right cycles Songs -> Artists -> Albums -> Playlists.
+        let optRight = try makeKeyEvent(keyCode: 124, modifiers: [.option])
+        _ = vc.debugHandleKeyDown(optRight)
+        #expect(vc.debugActiveSearchFilter == .artists)
+        #expect(vc.debugRowCount == 1)
+
+        _ = vc.debugHandleKeyDown(optRight)
+        #expect(vc.debugActiveSearchFilter == .albums)
+        #expect(vc.debugRowCount == 1)
+
+        // Drilling into an album from Albums tab and pressing Esc restores both query AND Albums tab.
+        let enter = try makeKeyEvent(keyCode: 36)
+        _ = vc.debugHandleKeyDown(enter)
+        #expect(vc.debugIsInAlbumDetail)
+        #expect(!vc.debugIsFilterBarVisible)
+        try await waitUntil { vc.debugIsInAlbumDetail && vc.debugRowCount == 2 }
+        let esc = try makeKeyEvent(keyCode: 53)
+        _ = vc.debugHandleKeyDown(esc)
+        #expect(!vc.debugIsInAlbumDetail)
+        #expect(vc.debugIsSearching)
+        #expect(vc.debugActiveSearchFilter == .albums)
+        #expect(vc.debugIsFilterBarVisible)
+
+        // Empty category tab shows category-specific empty message.
+        vc.debugSelectSearchFilter(.playlists)
+        #expect(vc.debugRowCount == 0)
+        #expect(vc.debugStatusText == "No playlists for ‘daft punk’")
+    }
+
+    @Test func topResultCardDirectPlayAndArtistSongRankingAndHoverActions() async throws {
+        let searchBody = #"""
+        {
+          "tracks":{"items":[
+            {"id":"t1","uri":"spotify:track:t1","name":"Get Lucky","duration_ms":248000,"artists":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"}]},
+            {"id":"t2","uri":"spotify:track:t2","name":"Instant Crush","duration_ms":337000,"artists":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"}]}
+          ]},
+          "artists":{"items":[{"id":"ar1","uri":"spotify:artist:ar1","name":"Daft Punk"}]},
+          "albums":{"items":[{"id":"al1","uri":"spotify:album:al1","name":"Random Access Memories","artists":[{"name":"Daft Punk"}]}]}
+        }
+        """#
+        PopoverMockURLProtocol.reset { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if request.url?.path == "/v1/search" {
+                return (response, Data(searchBody.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+
+        var playedTrackURIs: [String] = []
+        var playedContexts: [String] = []
+        var queuedURIs: [String] = []
+        var likedURIs: [String] = []
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { track, _, _, _, _ in playedTrackURIs.append(track.uri) }
+            actions.onPlayContext = { uri in playedContexts.append(uri) }
+            actions.onAddToQueue = { track in queuedURIs.append(track.uri) }
+            actions.onLikeTrack = { track, completion in
+                likedURIs.append(track.uri)
+                completion(true)
+            }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        // Combined "artist + song" query promotes "Get Lucky" as Top Result hero card.
+        vc.debugSetSearchText("daft punk get lucky")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 8 }
+        let topCard = try #require(vc.debugTopResultView(at: 1))
+        #expect(topCard.debugTitleText == "Get Lucky")
+        #expect(topCard.debugBadgeText == "Song")
+
+        // Clicking Play on the Top Result card plays immediately and records Recent Search.
+        topCard.debugClickPlay()
+        #expect(playedTrackURIs == ["spotify:track:t1"])
+        #expect(vc.debugRecentSearchCount == 1)
+
+        // Hover actions on a Song row (row 3: Instant Crush): Like + Add to Queue.
+        let songRow = try #require(vc.debugTrackRowView(at: 3))
+        songRow.debugClickLike()
+        songRow.debugClickQueue()
+        #expect(likedURIs == ["spotify:track:t2"])
+        #expect(queuedURIs == ["spotify:track:t2"])
+
+        // Hover Quick Play on Artist row (row 5: Daft Punk) plays context directly.
+        let artistRow = try #require(vc.debugTrackRowView(at: 5))
+        artistRow.debugClickQuickPlay()
+        #expect(playedContexts == ["spotify:artist:ar1"])
+
+        // Clear search and toggle Recent Searches view; Esc exits back to Library.
+        vc.debugSetSearchText("")
+        #expect(!vc.debugIsSearching)
+        vc.debugToggleRecentSearches()
+        #expect(vc.debugIsShowingRecentSearches)
+        #expect(vc.debugRowCount == 2) // Header + 1 recent item
+        #expect(vc.debugRowTitleText(at: 1) == "Get Lucky")
+
+        let esc = try makeKeyEvent(keyCode: 53)
+        _ = vc.debugHandleKeyDown(esc)
+        #expect(!vc.debugIsShowingRecentSearches)
     }
 }
