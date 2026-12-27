@@ -121,4 +121,201 @@ import Testing
         )
         #expect(optionsEvents == [.modesChanged(shuffle: false, repeatMode: .track)])
     }
+
+    @Test func positionSyncRequiresValidPositionAndUpdatesDuration() {
+        var lastURI: String?
+        var lastDuration: UInt32 = 180_000
+        var lastShuffle = false
+        var lastRepeat: RepeatMode = .off
+
+        func parse(_ text: String) -> [EngineEvent] {
+            SoloistProtocol.parseEvents(
+                from: text,
+                lastTrackURI: &lastURI,
+                lastDurationMs: &lastDuration,
+                lastShuffle: &lastShuffle,
+                lastRepeatMode: &lastRepeat
+            )
+        }
+
+        // Missing or non-numeric position_ms must not be coerced to 0.
+        #expect(parse(#"{"type":"position_sync","position":{"duration_ms":210000}}"#).isEmpty)
+        #expect(parse(#"{"type":"position_sync","position":{"position_ms":"12"}}"#).isEmpty)
+        #expect(parse(#"{"type":"position_sync","position":{"position_ms":true,"duration_ms":123}}"#).isEmpty)
+        #expect(lastDuration == 180_000)
+
+        // Nested position wins and updates the running duration.
+        #expect(parse(#"{"type":"position_sync","position":{"position_ms":1234,"duration_ms":240000},"duration_ms":999}"#)
+            == [.positionSync(positionMs: 1234, durationMs: 240_000)])
+        #expect(lastDuration == 240_000)
+
+        // Top-level duration_ms is used when the nested object omits it.
+        #expect(parse(#"{"type":"position_sync","position":{"position_ms":1500},"duration_ms":250000}"#)
+            == [.positionSync(positionMs: 1500, durationMs: 250_000)])
+        #expect(lastDuration == 250_000)
+
+        // Without any duration, the last known track duration is preserved.
+        #expect(parse(#"{"type":"position_sync","position":{"position_ms":1600}}"#)
+            == [.positionSync(positionMs: 1600, durationMs: 250_000)])
+    }
+
+    @Test func parserClampsOversizedNumbersAndRejectsBooleans() {
+        var lastURI: String?
+        var lastDuration: UInt32 = 0
+        var lastShuffle = false
+        var lastRepeat: RepeatMode = .off
+
+        let oversized = SoloistProtocol.parseEvents(
+            from: #"{"type":"position_sync","position":{"position_ms":5000000000,"duration_ms":9000000000}}"#,
+            lastTrackURI: &lastURI,
+            lastDurationMs: &lastDuration,
+            lastShuffle: &lastShuffle,
+            lastRepeatMode: &lastRepeat
+        )
+        #expect(oversized == [.positionSync(positionMs: UInt32.max, durationMs: UInt32.max)])
+        #expect(lastDuration == UInt32.max)
+
+        let booleans = SoloistProtocol.parseEvents(
+            from: #"{"type":"position_sync","position":{"position_ms":true,"duration_ms":true}}"#,
+            lastTrackURI: &lastURI,
+            lastDurationMs: &lastDuration,
+            lastShuffle: &lastShuffle,
+            lastRepeatMode: &lastRepeat
+        )
+        #expect(booleans.isEmpty)
+
+        let boolDurationTrack = SoloistProtocol.parseEvents(
+            from: #"{"type":"playback_state","status":"playing","item":{"uri":"spotify:track:booldur","duration_ms":true}}"#,
+            lastTrackURI: &lastURI,
+            lastDurationMs: &lastDuration,
+            lastShuffle: &lastShuffle,
+            lastRepeatMode: &lastRepeat
+        )
+        #expect(boolDurationTrack.contains(.trackChanged(EngineTrack(
+            uri: "spotify:track:booldur",
+            title: "",
+            artist: "",
+            album: "",
+            artworkURL: "",
+            durationMs: 0
+        ))))
+    }
+
+    @Test func partialOptionsPreserveOmittedShuffleAndRepeat() {
+        var lastURI: String?
+        var lastDuration: UInt32 = 0
+        var lastShuffle = false
+        var lastRepeat: RepeatMode = .off
+
+        func parse(_ text: String) -> [EngineEvent] {
+            SoloistProtocol.parseEvents(
+                from: text,
+                lastTrackURI: &lastURI,
+                lastDurationMs: &lastDuration,
+                lastShuffle: &lastShuffle,
+                lastRepeatMode: &lastRepeat
+            )
+        }
+
+        #expect(parse(#"{"type":"options_changed","options":{"shuffle":true,"repeat":"track"}}"#)
+            == [.modesChanged(shuffle: true, repeatMode: .track)])
+
+        // A partial shuffle update keeps the previous repeat mode.
+        #expect(parse(#"{"type":"options_changed","options":{"shuffle":false}}"#)
+            == [.modesChanged(shuffle: false, repeatMode: .track)])
+
+        // A partial repeat update keeps the previous shuffle flag.
+        #expect(parse(#"{"type":"options_changed","options":{"repeat":"context"}}"#)
+            == [.modesChanged(shuffle: false, repeatMode: .context)])
+
+        // Legacy boolean flags still update repeat state.
+        #expect(parse(#"{"type":"options_changed","options":{"repeating_track":false,"repeating_context":false}}"#)
+            == [.modesChanged(shuffle: false, repeatMode: .off)])
+
+        #expect(parse(#"{"type":"options_changed","options":{"shuffle":true,"repeat":"context"}}"#)
+            == [.modesChanged(shuffle: true, repeatMode: .context)])
+
+        // Partial options inside playback snapshots preserve omitted fields too.
+        #expect(parse(#"{"type":"playback_state","status":"playing","options":{"shuffle":false}}"#)
+            == [.playbackState(.playing, positionMs: nil, durationMs: 0),
+                .modesChanged(shuffle: false, repeatMode: .context)])
+
+        #expect(parse(#"{"type":"playback_state","status":"playing","options":{"repeat":"track"}}"#)
+            == [.playbackState(.playing, positionMs: nil, durationMs: 0),
+                .modesChanged(shuffle: false, repeatMode: .track)])
+    }
+
+    @Test func trackChangeDoesNotCarryOverPreviousTrackDuration() {
+        var lastURI: String?
+        var lastDuration: UInt32 = 0
+        var lastShuffle = false
+        var lastRepeat: RepeatMode = .off
+
+        func parse(_ text: String) -> [EngineEvent] {
+            SoloistProtocol.parseEvents(
+                from: text,
+                lastTrackURI: &lastURI,
+                lastDurationMs: &lastDuration,
+                lastShuffle: &lastShuffle,
+                lastRepeatMode: &lastRepeat
+            )
+        }
+
+        let first = parse(#"{"type":"playback_state","status":"playing","item":{"uri":"spotify:track:first","duration_ms":200000}}"#)
+        #expect(first.contains(.playbackState(.playing, positionMs: nil, durationMs: 200_000)))
+        #expect(lastDuration == 200_000)
+
+        // New track without a duration must clear the previous track's duration.
+        let second = parse(#"{"type":"playback_state","status":"playing","item":{"uri":"spotify:track:second"}}"#)
+        #expect(second.contains(.trackChanged(EngineTrack(
+            uri: "spotify:track:second",
+            title: "",
+            artist: "",
+            album: "",
+            artworkURL: "",
+            durationMs: 0
+        ))))
+        #expect(second.contains(.playbackState(.playing, positionMs: nil, durationMs: 0)))
+        #expect(lastDuration == 0)
+
+        // A later same-track snapshot still fills in the duration once known.
+        let third = parse(#"{"type":"playback_changed","status":"paused","item":{"uri":"spotify:track:second","duration_ms":123000}}"#)
+        #expect(third == [.playbackState(.paused, positionMs: nil, durationMs: 123_000)])
+        #expect(lastDuration == 123_000)
+    }
+
+    @Test func repeatCommandsEnableTargetBeforeDisablingOtherMode() {
+        let trackToContext = SoloistProtocol.repeatCommands(from: .track, to: .context)
+        #expect(trackToContext.map(\.command) == ["set_repeat_context", "set_repeat_track"])
+        #expect(trackToContext.map(\.enabled) == [true, false])
+
+        let contextToTrack = SoloistProtocol.repeatCommands(from: .context, to: .track)
+        #expect(contextToTrack.map(\.command) == ["set_repeat_track", "set_repeat_context"])
+        #expect(contextToTrack.map(\.enabled) == [true, false])
+
+        let offToContext = SoloistProtocol.repeatCommands(from: .off, to: .context)
+        #expect(offToContext.map(\.command) == ["set_repeat_context"])
+        #expect(offToContext.map(\.enabled) == [true])
+
+        let contextToOff = SoloistProtocol.repeatCommands(from: .context, to: .off)
+        #expect(contextToOff.map(\.command) == ["set_repeat_context"])
+        #expect(contextToOff.map(\.enabled) == [false])
+
+        #expect(SoloistProtocol.repeatCommands(from: .off, to: .off).isEmpty)
+    }
+
+    @Test func logLineBufferHandlesSplitChunksAndDeviceIDParsing() {
+        let buffer = LogLineBuffer()
+        #expect(buffer.append(Data("starting device_i".utf8)).isEmpty)
+        #expect(buffer.append(Data("d=fake-123 more\nnext line".utf8))
+            == ["starting device_id=fake-123 more"])
+        #expect(EngineBridge.parseDeviceID(from: "starting device_id=fake-123 more") == "fake-123")
+        #expect(EngineBridge.parseDeviceID(from: "device_id=fake-123, extra") == "fake-123")
+        #expect(EngineBridge.parseDeviceID(from: "no id here") == nil)
+
+        #expect(buffer.append(Data("\r\n".utf8)) == ["next line"])
+        #expect(buffer.append(Data("tail".utf8)).isEmpty)
+        #expect(buffer.takeRemainder() == "tail")
+        #expect(buffer.takeRemainder() == nil)
+    }
 }

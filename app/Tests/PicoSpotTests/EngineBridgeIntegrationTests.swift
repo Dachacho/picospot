@@ -15,6 +15,7 @@ import Testing
         let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
         let binURL = root.appendingPathComponent("soloist")
         let keyCaptureURL = root.appendingPathComponent("captured_key.txt")
+        let argsCaptureURL = root.appendingPathComponent("captured_args.txt")
         let cmdLogURL = root.appendingPathComponent("commands.jsonl")
         try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
@@ -31,6 +32,9 @@ import Testing
             with open(\(Self.pyString(keyCaptureURL.path)), "w") as f:
                 f.write(key)
             sys.exit(0)
+
+        with open(\(Self.pyString(argsCaptureURL.path)), "w") as f:
+            f.write(" ".join(sys.argv))
 
         data_dir = sys.argv[sys.argv.index("-D") + 1]
         with open(os.path.join(data_dir, "soloist.pid"), "w") as f:
@@ -107,6 +111,8 @@ import Testing
             }
         })
         send_text(conn, {"type": "options_changed", "options": {"shuffle": True, "repeat": "track"}})
+        # Partial options update: shuffle only; repeat must remain "track".
+        send_text(conn, {"type": "options_changed", "options": {"shuffle": False}})
         send_text(conn, {"type": "playback_changed", "status": "paused"})
 
         while running:
@@ -149,20 +155,20 @@ import Testing
         }
         defer { bridge.shutdown() }
 
+        // Updated volume must be used by the next engine launch.
+        bridge.updateInitialVolume(32_768)
         bridge.start(apiKey: "test-secret-key")
 
-        // Wait up to 5s for WS events to arrive
-        let deadline = Date().addingTimeInterval(5.0)
-        while Date() < deadline {
-            if events.contains(.playbackState(.paused, positionMs: nil, durationMs: 200_000)) {
-                break
-            }
-            try await Task.sleep(for: .milliseconds(10))
+        let gotPaused = await waitUntil(timeout: 12) {
+            events.contains(.playbackState(.paused, positionMs: nil, durationMs: 200_000))
         }
+        #expect(gotPaused)
 
-        // 1. API key arrived via stdin
+        // 1. API key arrived via stdin and launch args reflect updateInitialVolume.
         let capturedKey = try String(contentsOf: keyCaptureURL, encoding: .utf8)
         #expect(capturedKey == "test-secret-key")
+        let capturedArgs = try String(contentsOf: argsCaptureURL, encoding: .utf8)
+        #expect(capturedArgs.contains("-i 50"))
 
         // 2. Device ID discovered from .device_id fallback
         #expect(bridge.isConnected)
@@ -170,7 +176,7 @@ import Testing
         #expect(bridge.deviceID == "fake-device-123")
         #expect(events.contains(.connectionChanged(.connected, deviceID: "fake-device-123")))
 
-        // 3. Initial events + options_changed + playback_changed(positionMs: nil)
+        // 3. Initial events + options_changed + partial options + playback_changed(positionMs: nil)
         #expect(events.contains(.authStateChanged(loggedIn: true)))
         #expect(events.contains(.trackChanged(EngineTrack(
             uri: "spotify:track:int1",
@@ -182,6 +188,7 @@ import Testing
         ))))
         #expect(events.contains(.playbackState(.playing, positionMs: 12_000, durationMs: 200_000)))
         #expect(events.contains(.modesChanged(shuffle: true, repeatMode: .track)))
+        #expect(events.contains(.modesChanged(shuffle: false, repeatMode: .track)))
         #expect(events.contains(.playbackState(.paused, positionMs: nil, durationMs: 200_000)))
 
         // 4. Send outbound commands over real WebSocket
@@ -191,30 +198,34 @@ import Testing
         #expect(bridge.setRepeat(.context))
         #expect(bridge.pause())
 
-        let cmdDeadline = Date().addingTimeInterval(3.0)
+        let expectedCommands: Set<String> = [
+            "activate", "play", "seek", "set_shuffle",
+            "set_repeat_context", "set_repeat_track", "pause",
+        ]
         var recordedCommands: [String] = []
-        while Date() < cmdDeadline {
-            if let raw = try? String(contentsOf: cmdLogURL, encoding: .utf8) {
-                let lines = raw.split(separator: "\n").map(String.init)
-                if lines.count >= 6 {
-                    recordedCommands = lines
-                    break
-                }
-            }
-            try await Task.sleep(for: .milliseconds(10))
+        let commandsArrived = await waitUntil(timeout: 8) {
+            guard let raw = try? String(contentsOf: cmdLogURL, encoding: .utf8) else { return false }
+            let lines = raw.split(separator: "\n").map(String.init)
+            recordedCommands = lines
+            let names = Set(lines.compactMap { Self.commandName(from: $0) })
+            return expectedCommands.isSubset(of: names)
         }
+        #expect(commandsArrived)
 
-        let commandNames: [String] = recordedCommands.compactMap { line in
-            guard let data = line.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-            return json["command"] as? String
-        }
+        let commandNames: [String] = recordedCommands.compactMap { Self.commandName(from: $0) }
         #expect(commandNames.contains("activate"))
         #expect(commandNames.contains("play"))
         #expect(commandNames.contains("seek"))
         #expect(commandNames.contains("set_shuffle"))
         #expect(commandNames.contains("set_repeat_context"))
+        #expect(commandNames.contains("set_repeat_track"))
         #expect(commandNames.contains("pause"))
+
+        // Switching from track -> context must enable context before disabling track
+        // so Soloist never emits an intermediate `.off` state.
+        let contextIndex = try #require(commandNames.firstIndex(of: "set_repeat_context"))
+        let trackIndex = try #require(commandNames.firstIndex(of: "set_repeat_track"))
+        #expect(contextIndex < trackIndex)
 
         // 5. Shutdown terminates the child process cleanly
         let pidStr = try String(contentsOf: dataDir.appendingPathComponent("soloist.pid"), encoding: .utf8)
@@ -222,7 +233,8 @@ import Testing
         let pid = try #require(Int32(pidStr))
         bridge.shutdown()
         #expect(!bridge.isConnected)
-        #expect(kill(pid, 0) != 0)
+        let processExited = await waitUntil(timeout: 3) { kill(pid, 0) != 0 }
+        #expect(processExited)
     }
 
     @Test func staleSoloistProcessIsTerminatedBeforeLaunch() async throws {
@@ -230,33 +242,29 @@ import Testing
         let root = fm.temporaryDirectory.appendingPathComponent("picospot-orphan-\(UUID().uuidString)", isDirectory: true)
         let dataDir = root.appendingPathComponent("data", isDirectory: true)
         let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
-        // Reuse a cached ad-hoc signed Mach-O executable literally named `soloist`
-        // so Darwin `proc_pidpath` resolves its lastPathComponent as "soloist" without
-        // invoking `/usr/bin/cc` on every test run.
-        let cachedBinDir = fm.temporaryDirectory.appendingPathComponent("picospot-test-soloist-v1", isDirectory: true)
-        let orphanBinary = cachedBinDir.appendingPathComponent("soloist")
+        // Build a private per-test ad-hoc signed Mach-O executable literally named
+        // `soloist` so Darwin `proc_pidpath` resolves its lastPathComponent as
+        // "soloist" without sharing a mutable cache path across parallel runs.
+        let orphanBinDir = root.appendingPathComponent("orphan-bin", isDirectory: true)
+        let orphanBinary = orphanBinDir.appendingPathComponent("soloist")
         let dummyLauncher = root.appendingPathComponent("dummy_soloist")
         try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: cachedBinDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: orphanBinDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
 
-        if !fm.isExecutableFile(atPath: orphanBinary.path) {
-            let orphanSource = root.appendingPathComponent("soloist.c")
-            let tmpBinary = root.appendingPathComponent("soloist")
-            try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(
-                to: orphanSource,
-                atomically: true,
-                encoding: .utf8
-            )
-            let cc = Process()
-            cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
-            cc.arguments = [orphanSource.path, "-o", tmpBinary.path]
-            try cc.run()
-            cc.waitUntilExit()
-            #expect(cc.terminationStatus == 0)
-            try? fm.moveItem(at: tmpBinary, to: orphanBinary)
-        }
+        let orphanSource = root.appendingPathComponent("soloist.c")
+        try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(
+            to: orphanSource,
+            atomically: true,
+            encoding: .utf8
+        )
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = [orphanSource.path, "-o", orphanBinary.path]
+        try cc.run()
+        cc.waitUntilExit()
+        #expect(cc.terminationStatus == 0)
 
         let orphan = Process()
         orphan.executableURL = orphanBinary
@@ -269,7 +277,7 @@ import Testing
             }
         }
         // Confirm the orphan stays genuinely alive before EngineBridge starts.
-        try await Task.sleep(for: .milliseconds(15))
+        try await Task.sleep(for: .milliseconds(25))
         #expect(orphan.isRunning)
 
         try "\(orphanPID)\n".write(
@@ -295,13 +303,287 @@ import Testing
         bridge.start(apiKey: nil)
 
         // Bounded check (do not hang 30s if cleanup is broken).
-        let deadline = Date().addingTimeInterval(1.5)
-        while orphan.isRunning && Date() < deadline {
-            try await Task.sleep(for: .milliseconds(5))
+        let terminated = await waitUntil(timeout: 5) { !orphan.isRunning }
+        // Orphaned `soloist` must have been terminated before launch.
+        #expect(terminated)
+    }
+
+    @Test func setupAPIKeyDrainsLargeStdoutAndStderrWithoutDeadlock() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("picospot-key-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = root.appendingPathComponent("data", isDirectory: true)
+        let binURL = root.appendingPathComponent("fake-soloist")
+        let keyCaptureURL = root.appendingPathComponent("captured_key.txt")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let script = """
+        #!/usr/bin/env python3
+        import sys
+
+        assert "large-key" not in " ".join(sys.argv), "API key leaked in argv!"
+        key = sys.stdin.read().strip()
+        with open(\(Self.pyString(keyCaptureURL.path)), "w") as f:
+            f.write(key)
+        sys.stdout.write("o" * 200000)
+        sys.stdout.flush()
+        sys.stderr.write("stderr line\\n" * 20000)
+        sys.stderr.flush()
+        sys.exit(0)
+        """
+        try script.write(to: binURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binURL.path)
+
+        let outcome: String? = await withTaskGroup(of: String?.self, returning: String?.self) { group in
+            group.addTask {
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try EngineBridge.setupAPIKey(
+                            "large-key",
+                            dataDir: dataDir.path,
+                            binary: binURL
+                        )
+                    }.value
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(8))
+                return "timed out"
+            }
+            let first = await group.next() ?? "timed out"
+            group.cancelAll()
+            return first
         }
 
-        // Orphaned `soloist` must have been terminated before launch.
-        #expect(!orphan.isRunning)
+        #expect(outcome == nil)
+        let capturedKey = try String(contentsOf: keyCaptureURL, encoding: .utf8)
+        #expect(capturedKey == "large-key")
+    }
+
+    @Test func webSocketHandshakeIsVerifiedAndReconnectsAfterUnexpectedClose() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("picospot-ws-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = root.appendingPathComponent("data", isDirectory: true)
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        let binURL = root.appendingPathComponent("soloist")
+        let acceptedMarker = root.appendingPathComponent("accepted.txt")
+        try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let fakeSoloist = """
+        #!/usr/bin/env python3
+        import base64, hashlib, json, os, signal, socket, struct, sys, time
+
+        data_dir = sys.argv[sys.argv.index("-D") + 1]
+        with open(os.path.join(data_dir, "soloist.pid"), "w") as f:
+            f.write(str(os.getpid()))
+        with open(os.path.join(data_dir, ".device_id"), "w") as f:
+            f.write("reconnect-device")
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+        with open(os.path.join(data_dir, "ws.port"), "w") as f:
+            f.write(str(port))
+
+        running = True
+        def handle_term(signum, frame):
+            global running
+            running = False
+            try: srv.close()
+            except Exception: pass
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, handle_term)
+
+        def send_text(conn, obj):
+            data = json.dumps(obj).encode("utf-8")
+            l = len(data)
+            if l < 126:
+                hdr = bytes([0x81, l])
+            else:
+                hdr = struct.pack("!BBH", 0x81, 126, l)
+            conn.sendall(hdr + data)
+
+        def read_request(conn):
+            req = b""
+            while b"\\r\\n\\r\\n" not in req:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    raise EOFError()
+                req += chunk
+            hdr_part, _ = req.split(b"\\r\\n\\r\\n", 1)
+            ws_key = ""
+            for line in hdr_part.decode().split("\\r\\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    ws_key = line.split(":", 1)[1].strip()
+            return base64.b64encode(
+                hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            ).decode()
+
+        def complete_handshake(conn, accept):
+            conn.sendall(
+                f"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {accept}\\r\\n\\r\\n".encode()
+            )
+
+        # First connection: delay the HTTP 101 handshake so the test can verify
+        # EngineBridge does not report connected before the socket is actually open.
+        try:
+            conn, _ = srv.accept()
+            accept = read_request(conn)
+            with open(\(Self.pyString(acceptedMarker.path)), "w") as f:
+                f.write("accepted")
+            time.sleep(0.6)
+            complete_handshake(conn, accept)
+            send_text(conn, {"type": "auth_state", "logged_in": True})
+            send_text(conn, {
+                "type": "playback_state",
+                "status": "playing",
+                "position": {"position_ms": 1000},
+                "item": {"uri": "spotify:track:first", "duration_ms": 111000}
+            })
+            time.sleep(0.5)
+            conn.close()
+        except Exception:
+            pass
+
+        # Second connection: EngineBridge should reconnect while the process
+        # is still running.
+        try:
+            conn2, _ = srv.accept()
+            accept2 = read_request(conn2)
+            complete_handshake(conn2, accept2)
+            send_text(conn2, {"type": "auth_state", "logged_in": True})
+            send_text(conn2, {
+                "type": "playback_state",
+                "status": "playing",
+                "position": {"position_ms": 2000},
+                "item": {"uri": "spotify:track:second", "duration_ms": 222000}
+            })
+            while running:
+                conn2.settimeout(0.2)
+                try:
+                    data = conn2.recv(4096)
+                    if not data:
+                        break
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+        except Exception:
+            pass
+        """
+        try fakeSoloist.write(to: binURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binURL.path)
+
+        var events: [EngineEvent] = []
+        let config = EngineConfiguration(
+            deviceName: "PicoSpotReconnectTest",
+            dataDir: dataDir.path,
+            cacheDir: cacheDir.path,
+            initialVolume: 52428,
+            binaryURL: binURL
+        )
+        let bridge = EngineBridge(configuration: config) { event in
+            events.append(event)
+        }
+        defer { bridge.shutdown() }
+
+        bridge.start(apiKey: nil)
+
+        let accepted = await waitUntil(timeout: 10) {
+            fm.fileExists(atPath: acceptedMarker.path)
+        }
+        #expect(accepted)
+        // The server accepted TCP and read the upgrade request but has not sent
+        // HTTP 101 yet; EngineBridge must still report disconnected.
+        #expect(!bridge.isConnected)
+
+        let sawFirst = await waitUntil(timeout: 10) {
+            events.contains(.playbackState(.playing, positionMs: 1000, durationMs: 111_000))
+        }
+        #expect(sawFirst)
+        #expect(bridge.isConnected)
+        #expect(events.contains(.connectionChanged(.connected, deviceID: "reconnect-device")))
+
+        let sawReconnect = await waitUntil(timeout: 10) {
+            events.contains(.playbackState(.playing, positionMs: 2000, durationMs: 222_000))
+        }
+        #expect(sawReconnect)
+        #expect(bridge.isConnected)
+        #expect(!events.contains(.connectionChanged(.disconnected, deviceID: nil)))
+    }
+
+    @Test func processExitReportsRealErrorAndCancelsStartupWait() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("picospot-exit-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = root.appendingPathComponent("data", isDirectory: true)
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        let launcher = root.appendingPathComponent("soloist")
+        try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        try "#!/bin/sh\nexit 10\n".write(to: launcher, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launcher.path)
+
+        var events: [EngineEvent] = []
+        let config = EngineConfiguration(
+            deviceName: "PicoSpotExitTest",
+            dataDir: dataDir.path,
+            cacheDir: cacheDir.path,
+            initialVolume: 52428,
+            binaryURL: launcher
+        )
+        let bridge = EngineBridge(configuration: config) { event in
+            events.append(event)
+        }
+        defer { bridge.shutdown() }
+
+        bridge.start(apiKey: nil)
+
+        let sawExitError = await waitUntil(timeout: 8) {
+            events.contains(.error(
+                code: 10,
+                message: "Spotify Soloist build expired (90-day limit). Download the latest macOS build to continue."
+            ))
+        }
+        #expect(sawExitError)
+        #expect(events.contains(.connectionChanged(.disconnected, deviceID: nil)))
+        #expect(!bridge.isConnected)
+
+        try await Task.sleep(for: .milliseconds(300))
+        let timeoutOverwroteExit = events.contains { event in
+            if case .error(let code, let message) = event {
+                return code == -1 && message.contains("Timed out waiting")
+            }
+            return false
+        }
+        #expect(!timeoutOverwroteExit)
+    }
+
+    private func waitUntil(timeout: TimeInterval,
+                           poll: Duration = .milliseconds(10),
+                           condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: poll)
+        }
+        return condition()
+    }
+
+    private static func commandName(from line: String) -> String? {
+        guard let data = line.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return json["command"] as? String
     }
 
     private static func pyString(_ value: String) -> String {
