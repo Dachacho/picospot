@@ -18,6 +18,33 @@ struct PicoSpotThemeTests {
         return NSImage(cgImage: try #require(bitmap.makeImage()), size: NSSize(width: 128, height: 128))
     }
 
+    static func pixelCover(fill: Int, outlier: Int) throws -> NSImage {
+        let space = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let bitmap = try #require(CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8,
+                                            bytesPerRow: 64, space: space,
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        bitmap.setFillColor(PicoSpotTheme.srgb(fill).cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        bitmap.setFillColor(PicoSpotTheme.srgb(outlier).cgColor)
+        bitmap.fill(CGRect(x: 8, y: 8, width: 1, height: 1))
+        return NSImage(cgImage: try #require(bitmap.makeImage()), size: NSSize(width: 16, height: 16))
+    }
+
+    static func keyEvent(_ keyCode: UInt16) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: keyCode
+        ))
+    }
+
     private func resolve(_ color: NSColor, in name: NSAppearance.Name) throws -> NSColor {
         let appearance = try #require(NSAppearance(named: name))
         var resolved: NSColor?
@@ -128,5 +155,111 @@ struct PicoSpotThemeTests {
         #expect(!scrubber.isDragging)
         scrubber.update(fraction: 0.2, hasKnownDuration: true)
         #expect(scrubber.highlightedTickIndex == 14)
+    }
+
+    @Test func bucketedAccentFavorsDominantMutedColorOverTinyOutlier() throws {
+        let image = try Self.pixelCover(fill: 0x3A6EA5, outlier: 0xFF0000)
+        let accent = PicoSpotTheme.extractAccent(from: image)
+        for name in [NSAppearance.Name.darkAqua, .aqua] {
+            let color = try resolve(accent, in: name)
+            #expect((0.52...0.66).contains(color.hueComponent))
+        }
+    }
+
+    @Test func grayscalePixelCoverUsesBraunAmber() throws {
+        let image = try Self.pixelCover(fill: 0x777777, outlier: 0xEFEFEF)
+        let accent = PicoSpotTheme.extractAccent(from: image)
+        #expect(try resolve(accent, in: .darkAqua) == PicoSpotTheme.srgb(0xFF945E))
+        #expect(try resolve(accent, in: .aqua) == PicoSpotTheme.srgb(0xC2410C))
+    }
+
+    @Test func motionDurationRespectsReduceMotion() {
+        #expect(PicoSpotTheme.motionDuration(0.18, reduceMotion: true) == 0)
+        #expect(PicoSpotTheme.motionDuration(0.10, reduceMotion: false) == 0.10)
+        #expect(PicoSpotTheme.motionDuration(0.12, reduceMotion: false) > 0)
+        if PicoSpotTheme.isReduceMotion {
+            #expect(PicoSpotTheme.microMotionDuration == 0)
+            #expect(PicoSpotTheme.surfaceInDuration == 0)
+            #expect(PicoSpotTheme.surfaceOutDuration == 0)
+        } else {
+            #expect(PicoSpotTheme.microMotionDuration == 0.10)
+            #expect(PicoSpotTheme.surfaceInDuration == 0.18)
+            #expect(PicoSpotTheme.surfaceOutDuration == 0.12)
+        }
+    }
+
+    @Test func scrubberSpeaksSpokenTimeAndSeeksWithKeyboard() throws {
+        let scrubber = TickScrubberView(frame: NSRect(x: 0, y: 0, width: 226, height: 20))
+        #expect(scrubber.accessibilityValue() as? String == "0:00")
+
+        scrubber.durationMs = 180_000
+        scrubber.update(fraction: 60_000.0 / 180_000.0, hasKnownDuration: true)
+        #expect(scrubber.accessibilityValue() as? String == "1:00 of 3:00")
+
+        var committed: [Double] = []
+        scrubber.onCommitFraction = { committed.append($0) }
+
+        scrubber.keyDown(with: try Self.keyEvent(124)) // Right: +5s
+        #expect(abs((committed.last ?? -1) - 65_000.0 / 180_000.0) < 1e-9)
+
+        scrubber.keyDown(with: try Self.keyEvent(123)) // Left: -5s
+        #expect(abs((committed.last ?? -1) - 60_000.0 / 180_000.0) < 1e-9)
+
+        scrubber.keyDown(with: try Self.keyEvent(116)) // Page Up: +15s
+        #expect(abs((committed.last ?? -1) - 75_000.0 / 180_000.0) < 1e-9)
+
+        scrubber.keyDown(with: try Self.keyEvent(121)) // Page Down: -15s
+        #expect(abs((committed.last ?? -1) - 60_000.0 / 180_000.0) < 1e-9)
+
+        scrubber.keyDown(with: try Self.keyEvent(115)) // Home
+        #expect(committed.last == 0)
+        #expect(scrubber.accessibilityValue() as? String == "0:00 of 3:00")
+
+        scrubber.keyDown(with: try Self.keyEvent(119)) // End
+        #expect(committed.last == 1)
+        #expect(scrubber.accessibilityValue() as? String == "3:00 of 3:00")
+
+        scrubber.keyDown(with: try Self.keyEvent(124)) // Clamps at end
+        #expect(committed.last == 1)
+        scrubber.keyDown(with: try Self.keyEvent(115))
+        scrubber.keyDown(with: try Self.keyEvent(123)) // Clamps at start
+        #expect(committed.last == 0)
+    }
+
+    @Test func escapeCancelsActiveScrubberDrag() throws {
+        let scrubber = TickScrubberView(frame: NSRect(x: 0, y: 0, width: 226, height: 20))
+        scrubber.durationMs = 120_000
+        scrubber.update(fraction: 0.25, hasKnownDuration: true)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 226, height: 20),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = scrubber
+        defer { window.close() }
+
+        let point = scrubber.convert(NSPoint(x: scrubber.bounds.midX, y: scrubber.bounds.midY), to: nil)
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: point,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        scrubber.mouseDown(with: down)
+        #expect(scrubber.isDragging)
+
+        var cancelCount = 0
+        scrubber.onCancelDrag = { cancelCount += 1 }
+        scrubber.keyDown(with: try Self.keyEvent(53))
+        #expect(!scrubber.isDragging)
+        #expect(cancelCount == 1)
     }
 }
