@@ -626,6 +626,8 @@ private final class PopoverTestCounter: @unchecked Sendable {
                 body = #"{"queue":[\#(track)]}"#
             case "/v1/me/player/recently-played", "/v1/playlists/p/items", "/v1/me/tracks":
                 body = #"{"items":[{"track":\#(track)}]}"#
+            case "/v1/me/albums":
+                body = #"{"items":[{"album":{"id":"a","name":"Album","uri":"spotify:album:a","artists":[{"name":"Artist"}]}}]}"#
             case "/v1/search":
                 body = #"{"albums":{"items":[{"id":"a","name":"Album","uri":"spotify:album:a"}]}}"#
             case "/v1/albums/a/tracks":
@@ -656,13 +658,17 @@ private final class PopoverTestCounter: @unchecked Sendable {
             session.invalidateAndCancel()
             PopoverMockURLProtocol.reset()
         }
-        for (index, destination) in [PopoverViewController.LibraryDestination.playlists, .liked, .queue, .recentlyPlayed].enumerated() {
+        for (index, destination) in [PopoverViewController.LibraryDestination.playlists, .liked, .albums, .queue, .recentlyPlayed].enumerated() {
             vc.handlePopoverWillShow()
-            let event = try makeKeyEvent(keyCode: UInt16(18 + index), modifiers: .command, characters: String(index + 1))
+            let keyCodes: [UInt16] = [18, 19, 20, 21, 23]
+            let event = try makeKeyEvent(keyCode: keyCodes[index], modifiers: .command, characters: String(index + 1))
             #expect(vc.debugHandleKeyDown(event) == nil)
             #expect(vc.debugLibraryDestination == destination)
-            if destination == .liked {
+            if destination == .liked || destination == .albums {
                 try await waitUntil { vc.debugRowCount == 1 }
+            }
+            if destination == .albums {
+                #expect(vc.debugMenu(for: 0).items.map(\.title) == ["View Tracks", "Play Album", "Remove from Liked Albums", "Copy Spotify Link"])
             }
             if destination == .queue || destination == .recentlyPlayed {
                 try await waitUntil { vc.debugSnapshotCount == 1 }
@@ -767,7 +773,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         try await waitUntil { vc.debugRowCount == 2 }
         let enter = try makeKeyEvent(keyCode: 36)
         for key: UInt16 in [53, 123] {
-            #expect(vc.debugMenu(for: 1).items.map(\.title) == ["View Tracks", "Play Album", "Copy Spotify Link"])
+            #expect(vc.debugMenu(for: 1).items.map(\.title) == ["View Tracks", "Play Album", "Save Album", "Copy Spotify Link"])
             vc.debugHandleKeyDown(enter)
             #expect(vc.debugIsInAlbumDetail)
             try await waitUntil { vc.debugRowCount == 2 }
@@ -973,7 +979,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
         #expect(vc.debugMenu(for: 4).items.isEmpty)
         #expect(vc.debugMenu(for: 5).items.map(\.title) == ["View Artist", "Play Artist", "Copy Spotify Link"])
         #expect(vc.debugMenu(for: 6).items.isEmpty)
-        #expect(vc.debugMenu(for: 7).items.map(\.title) == ["View Tracks", "Play Album", "Copy Spotify Link"])
+        #expect(vc.debugMenu(for: 7).items.map(\.title) == ["View Tracks", "Play Album", "Save Album", "Copy Spotify Link"])
     }
 
     @Test func artistDrillDownShowsPopularAndAlbumsAndUnwindsThroughAlbumToSearch() async throws {
@@ -1345,7 +1351,7 @@ private final class PopoverTestCounter: @unchecked Sendable {
             PopoverMockURLProtocol.reset()
         }
         let menu = vc.debugLibraryMenu()
-        #expect(menu.items.map(\.title) == ["Playlists", "Liked Songs", "Up Next", "Recently Played"])
+        #expect(menu.items.map(\.title) == ["Playlists", "Liked Songs", "Liked Albums", "Up Next", "Recently Played"])
         for (index, item) in menu.items.enumerated() {
             #expect(item.keyEquivalent == String(index + 1))
             #expect(item.keyEquivalentModifierMask.contains(.command))
@@ -2205,6 +2211,92 @@ private final class PopoverTestCounter: @unchecked Sendable {
             .filter { $0.url?.path == "/v1/me/tracks" }
             .compactMap { offset(of: $0) }
         #expect(offsets == ["0", "2"])
+    }
+
+    @Test func likedAlbumsPaginationCountsNullEntriesUsingRawItemCount() async throws {
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            guard url.path == "/v1/me/albums" else {
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+            let offset = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "offset" })?.value ?? "0"
+            if offset == "0" {
+                let body = #"{"items":[null,{"album":{"id":"alb1","uri":"spotify:album:alb1","name":"Album One","artists":[{"name":"Artist One"}]}}],"next":"https://api.spotify.com/v1/me/albums?offset=2"}"#
+                return (response, Data(body.utf8))
+            }
+            let body = #"{"items":[{"album":{"id":"alb2","uri":"spotify:album:alb2","name":"Album Two","artists":[{"name":"Artist Two"}]}}],"next":null}"#
+            return (response, Data(body.utf8))
+        }
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.switchLibrary(to: .albums)
+        try await waitUntil { vc.debugRowCount == 1 }
+        #expect(vc.debugRowTitleText(at: 0) == "Album One")
+        #expect(vc.debugRowTrailingText(at: 0) == "Artist One")
+        vc.debugLoadMoreForCurrentViewIfNeeded(row: 0)
+        try await waitUntil { vc.debugRowCount == 2 }
+        #expect(vc.debugRowAlbumIDs() == ["alb1", "alb2"])
+        vc.debugLoadMoreForCurrentViewIfNeeded(row: 1)
+        try await Task.sleep(for: .milliseconds(15))
+        let offsets = PopoverMockURLProtocol.requests
+            .filter { $0.url?.path == "/v1/me/albums" }
+            .compactMap { offset(of: $0) }
+        #expect(offsets == ["0", "2"])
+    }
+
+    @Test func likedAlbumsContextMenuSaveUnsaveRollbackAndDrillDown() async throws {
+        mockLibrary()
+        var albumActions: [String] = []
+        var failNext = false
+        let (vc, session) = makeController(configure: { callbacks in
+            callbacks.onSaveAlbum = { album, completion in
+                albumActions.append("save " + (album.spotifyURI ?? ""))
+                completion(!failNext)
+            }
+            callbacks.onUnsaveAlbum = { album, completion in
+                albumActions.append("unsave " + (album.spotifyURI ?? ""))
+                completion(!failNext)
+            }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.handlePopoverWillShow()
+        vc.switchLibrary(to: .albums)
+        try await waitUntil { vc.debugRowCount == 1 }
+        #expect(vc.debugKnownSavedAlbumURIs.contains("spotify:album:a"))
+
+        // Unsave succeeds -> flips to Save Album in menu.
+        let removeItem = try #require(vc.debugMenu(for: 0).item(withTitle: "Remove from Liked Albums"))
+        _ = removeItem.target?.perform(removeItem.action, with: removeItem)
+        #expect(albumActions == ["unsave spotify:album:a"])
+        #expect(vc.debugKnownUnsavedAlbumURIs.contains("spotify:album:a"))
+        #expect(vc.debugMenu(for: 0).item(withTitle: "Save Album") != nil)
+
+        // Save fails -> rolls back to unsaved.
+        failNext = true
+        let saveItem = try #require(vc.debugMenu(for: 0).item(withTitle: "Save Album"))
+        _ = saveItem.target?.perform(saveItem.action, with: saveItem)
+        #expect(albumActions == ["unsave spotify:album:a", "save spotify:album:a"])
+        #expect(vc.debugKnownUnsavedAlbumURIs.contains("spotify:album:a"))
+        #expect(vc.debugMenu(for: 0).item(withTitle: "Save Album") != nil)
+
+        // Pressing Return drills into AlbumDetail, Esc returns to Liked Albums.
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+        try await waitUntil { vc.debugIsInAlbumDetail && vc.debugRowTrackURIs() == ["spotify:track:t"] }
+        vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 53))
+        #expect(!vc.debugIsInAlbumDetail)
+        #expect(vc.debugLibraryDestination == .albums)
     }
 
     @Test func playlistsPaginationCountsNullEntriesUsingRawItemCount() async throws {
