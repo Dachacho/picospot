@@ -390,17 +390,17 @@ private func makeMockSession() -> URLSession {
         #expect(!SpotifyAPIError.isQuotaExceeded(body: ""))
     }
 
-    @Test func sharedRateLimitGateFailsFastAcrossClientsUntilReset() async throws {
+    @Test func rateLimitGateFailsFastAcrossEndpointsUntilResetAndIsolatesClients() async throws {
         let tokens = makeTokenProvider(
             validToken: { "token" },
             forceRefresh: { "token" }
         )
         let session = makeMockSession()
         defer { session.invalidateAndCancel() }
-        let firstClient = SpotifyWebAPIClient(tokens: tokens, session: session)
-        let secondClient = SpotifyWebAPIClient(tokens: tokens, session: session)
-        firstClient.resetRateLimitGate()
-        defer { firstClient.resetRateLimitGate() }
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+        let otherClient = SpotifyWebAPIClient(tokens: tokens, session: session)
+        client.resetRateLimitGate()
+        defer { client.resetRateLimitGate() }
 
         MockURLProtocol.reset { request in
             let url = request.url!
@@ -412,7 +412,7 @@ private func makeMockSession() -> URLSession {
         defer { MockURLProtocol.reset() }
 
         do {
-            _ = try await firstClient.playlists()
+            _ = try await client.playlists()
             Issue.record("Expected rateLimited error")
         } catch let error as SpotifyAPIError {
             #expect(error == .rateLimited)
@@ -421,13 +421,13 @@ private func makeMockSession() -> URLSession {
         }
 
         #expect(MockURLProtocol.requests.count == 1)
-        #expect(firstClient.activeRateLimitRemainingSeconds > 0)
-        #expect(secondClient.activeRateLimitRemainingSeconds > 0)
+        #expect(client.activeRateLimitRemainingSeconds > 0)
+        #expect(otherClient.activeRateLimitRemainingSeconds == 0)
 
-        // A different client instance must fail fast without hitting the network.
+        // Subsequent calls on the same client must fail fast without hitting the network.
         do {
-            _ = try await secondClient.devices()
-            Issue.record("Expected rateLimited error from shared gate")
+            _ = try await client.devices()
+            Issue.record("Expected rateLimited error from active gate")
         } catch let error as SpotifyAPIError {
             #expect(error == .rateLimited)
         } catch {
@@ -435,8 +435,8 @@ private func makeMockSession() -> URLSession {
         }
         #expect(MockURLProtocol.requests.count == 1)
 
-        firstClient.resetRateLimitGate()
-        #expect(secondClient.activeRateLimitRemainingSeconds == 0)
+        client.resetRateLimitGate()
+        #expect(client.activeRateLimitRemainingSeconds == 0)
 
         MockURLProtocol.reset { request in
             let url = request.url!
@@ -445,7 +445,7 @@ private func makeMockSession() -> URLSession {
                 Data(#"{"devices":[]}"#.utf8)
             )
         }
-        let devices = try await secondClient.devices()
+        let devices = try await client.devices()
         #expect(devices.isEmpty)
         #expect(MockURLProtocol.requests.count == 1)
     }
