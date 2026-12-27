@@ -11,6 +11,7 @@ actor AuthManager {
     private var refreshToken: String?
     private var expiresAt: Date?
     private var soloistAPIKey: String?
+    private var onSessionExpired: (@Sendable () async -> Void)?
 
     init(keychain: KeychainStore = KeychainStore(),
          oauth: OAuthPKCEClient = OAuthPKCEClient()) {
@@ -44,6 +45,10 @@ actor AuthManager {
         soloistAPIKey
     }
 
+    func setOnSessionExpired(_ handler: (@Sendable () async -> Void)?) {
+        onSessionExpired = handler
+    }
+
     func saveSoloistAPIKey(_ key: String) throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -56,11 +61,20 @@ actor AuthManager {
         guard !trimmed.isEmpty else {
             throw OAuthError.notAuthenticated
         }
-        if let soloistAPIKey, !soloistAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            try saveSoloistAPIKey(soloistAPIKey)
-        }
         let response = try await oauth.authenticate(clientID: trimmed, scopes: OAuthPKCEClient.scopes)
-        try persistWebAPI(clientID: trimmed, response: response, fallbackRefreshToken: nil)
+        var newSoloistKey: String?
+        if let soloistAPIKey {
+            let trimmedKey = soloistAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                newSoloistKey = trimmedKey
+            }
+        }
+        try persistWebAPI(
+            clientID: trimmed,
+            response: response,
+            fallbackRefreshToken: nil,
+            soloistAPIKey: newSoloistKey
+        )
         return response.accessToken
     }
 
@@ -86,7 +100,17 @@ actor AuthManager {
               let refreshToken, !refreshToken.isEmpty else {
             throw OAuthError.notAuthenticated
         }
-        let response = try await oauth.refresh(clientID: clientID, refreshToken: refreshToken)
+        let response: OAuthTokenResponse
+        do {
+            response = try await oauth.refresh(clientID: clientID, refreshToken: refreshToken)
+        } catch OAuthError.tokenExchangeFailed(let status, let body)
+                    where status == 400 && body.contains("invalid_grant") {
+            clearTokens()
+            if let onSessionExpired {
+                await onSessionExpired()
+            }
+            throw OAuthError.notAuthenticated
+        }
         try persistWebAPI(clientID: clientID, response: response, fallbackRefreshToken: refreshToken)
         return response.accessToken
     }
@@ -112,21 +136,31 @@ actor AuthManager {
 
     private func persistWebAPI(clientID: String,
                                response: OAuthTokenResponse,
-                               fallbackRefreshToken: String?) throws {
+                               fallbackRefreshToken: String?,
+                               soloistAPIKey: String? = nil) throws {
         let newRefresh = response.refreshToken ?? fallbackRefreshToken
         let expiry = Date().addingTimeInterval(TimeInterval(response.expiresIn))
 
-        try keychain.save(clientID, for: .clientID)
-        try keychain.save(response.accessToken, for: .accessToken)
+        var updates: [KeychainStore.Key: String] = [
+            .clientID: clientID,
+            .accessToken: response.accessToken,
+            .tokenExpiresAt: String(expiry.timeIntervalSince1970),
+        ]
         if let newRefresh {
-            try keychain.save(newRefresh, for: .refreshToken)
+            updates[.refreshToken] = newRefresh
         }
-        try keychain.save(String(expiry.timeIntervalSince1970), for: .tokenExpiresAt)
+        if let soloistAPIKey {
+            updates[.soloistAPIKey] = soloistAPIKey
+        }
+        try keychain.save(updates)
 
         self.clientID = clientID
         self.accessToken = response.accessToken
         if let newRefresh {
             self.refreshToken = newRefresh
+        }
+        if let soloistAPIKey {
+            self.soloistAPIKey = soloistAPIKey
         }
         self.expiresAt = expiry
     }

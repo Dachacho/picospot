@@ -80,6 +80,28 @@ import Testing
         )
     }
 
+    @Test func callbackStateIsValidatedBeforeError() throws {
+        let wrongState = try #require(URL(string: "http://127.0.0.1:8898/login?error=access_denied&state=wrong"))
+        #expect(throws: OAuthError.stateMismatch) {
+            try OAuthPKCEClient.authorizationCode(from: wrongState, expectedState: "expected")
+        }
+
+        let matchingStateDenied = try #require(
+            URL(string: "http://127.0.0.1:8898/login?error=access_denied&state=expected")
+        )
+        #expect(throws: OAuthError.authorizationDenied("access_denied")) {
+            try OAuthPKCEClient.authorizationCode(from: matchingStateDenied, expectedState: "expected")
+        }
+
+        let valid = try #require(URL(string: "http://127.0.0.1:8898/login?code=abc&state=expected"))
+        #expect(try OAuthPKCEClient.authorizationCode(from: valid, expectedState: "expected") == "abc")
+
+        let missingCode = try #require(URL(string: "http://127.0.0.1:8898/login?state=expected"))
+        #expect(throws: OAuthError.missingCode) {
+            try OAuthPKCEClient.authorizationCode(from: missingCode, expectedState: "expected")
+        }
+    }
+
     @Test func formEncodingSortsKeysAndEncodesValues() {
         let encoded = OAuthPKCEClient.formEncoded([
             "grant_type": "authorization_code",

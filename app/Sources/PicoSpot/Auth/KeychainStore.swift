@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum KeychainError: LocalizedError {
@@ -49,8 +50,15 @@ struct KeychainStore: Sendable {
     }
 
     func save(_ value: String, for key: Key) throws {
+        try save([key: value])
+    }
+
+    /// Persists multiple keys in a single atomic write.
+    func save(_ updates: [Key: String]) throws {
         var dict = loadAll()
-        dict[key.rawValue] = value
+        for (key, value) in updates {
+            dict[key.rawValue] = value
+        }
         try writeAll(dict)
     }
 
@@ -100,14 +108,60 @@ struct KeychainStore: Sendable {
     }
 
     private func writeAll(_ dict: [String: String]) throws {
+        let fm = FileManager.default
         let dir = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
+        try fm.createDirectory(
             at: dir,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
+        // Tighten permissions even when the directory already existed with a
+        // wider mode before creating any credential file inside it.
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
         let data = try JSONEncoder().encode(dict)
-        try data.write(to: fileURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        let tmpPath = dir
+            .appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
+            .path
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            throw KeychainError.storageError("open failed: errno \(errno)")
+        }
+
+        var fdClosed = false
+        var renamed = false
+        defer {
+            if !fdClosed {
+                _ = Darwin.close(fd)
+            }
+            if !renamed {
+                _ = unlink(tmpPath)
+            }
+        }
+
+        try data.withUnsafeBytes { rawBuffer in
+            guard rawBuffer.count > 0, let base = rawBuffer.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw KeychainError.storageError("write failed: errno \(errno)")
+                }
+                offset += written
+            }
+        }
+
+        if fsync(fd) != 0 {
+            throw KeychainError.storageError("fsync failed: errno \(errno)")
+        }
+        if Darwin.close(fd) != 0 {
+            throw KeychainError.storageError("close failed: errno \(errno)")
+        }
+        fdClosed = true
+        if rename(tmpPath, fileURL.path) != 0 {
+            throw KeychainError.storageError("rename failed: errno \(errno)")
+        }
+        renamed = true
     }
 }

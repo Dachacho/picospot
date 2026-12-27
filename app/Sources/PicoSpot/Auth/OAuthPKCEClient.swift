@@ -65,9 +65,15 @@ struct OAuthPKCEClient: Sendable {
     static let tokenEndpoint = "https://accounts.spotify.com/api/token"
 
     private let customSession: URLSession?
+    private let authenticateOverride: (@Sendable (String, [String]) async throws -> OAuthTokenResponse)?
+    private let refreshOverride: (@Sendable (String, String) async throws -> OAuthTokenResponse)?
 
-    init(session: URLSession? = nil) {
+    init(session: URLSession? = nil,
+         authenticateOverride: (@Sendable (String, [String]) async throws -> OAuthTokenResponse)? = nil,
+         refreshOverride: (@Sendable (String, String) async throws -> OAuthTokenResponse)? = nil) {
         self.customSession = session
+        self.authenticateOverride = authenticateOverride
+        self.refreshOverride = refreshOverride
     }
 
     static let scopes: [String] = [
@@ -128,13 +134,39 @@ struct OAuthPKCEClient: Sendable {
 
     // MARK: Flows
 
+    /// Extracts the authorization code from a loopback callback URL, validating
+    /// `state` before accepting any `error` parameter.
+    static func authorizationCode(from callbackURL: URL, expectedState: String) throws -> String {
+        let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)
+        let items = components?.queryItems ?? []
+        func value(_ name: String) -> String? {
+            items.first(where: { $0.name == name })?.value
+        }
+
+        // Never accept an error (or anything else) from a callback whose state
+        // does not match the state we generated for this login attempt.
+        guard value("state") == expectedState else {
+            throw OAuthError.stateMismatch
+        }
+        if let error = value("error") {
+            throw OAuthError.authorizationDenied(error)
+        }
+        guard let code = value("code"), !code.isEmpty else {
+            throw OAuthError.missingCode
+        }
+        return code
+    }
+
     func authenticate(clientID: String, scopes: [String] = Self.scopes) async throws -> OAuthTokenResponse {
+        if let authenticateOverride {
+            return try await authenticateOverride(clientID, scopes)
+        }
         let pkce = Self.makePKCE()
         guard let authURL = Self.authorizationURL(clientID: clientID, pkce: pkce, scopes: scopes) else {
             throw OAuthError.invalidAuthorizationURL
         }
 
-        let loopback = LoopbackCallbackServer(port: Self.callbackPort)
+        let loopback = LoopbackCallbackServer(port: Self.callbackPort, expectedState: pkce.state)
         try await loopback.start()
         defer { loopback.cancel() }
 
@@ -150,27 +182,15 @@ struct OAuthPKCEClient: Sendable {
         // Immediately stop listening before doing any network exchange.
         loopback.cancel()
 
-        let components = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)
-        let items = components?.queryItems ?? []
-        func value(_ name: String) -> String? {
-            items.first(where: { $0.name == name })?.value
-        }
-
-        if let error = value("error") {
-            throw OAuthError.authorizationDenied(error)
-        }
-        guard value("state") == pkce.state else {
-            throw OAuthError.stateMismatch
-        }
-        guard let code = value("code"), !code.isEmpty else {
-            throw OAuthError.missingCode
-        }
-
+        let code = try Self.authorizationCode(from: callbackURL, expectedState: pkce.state)
         return try await exchangeCode(code: code, verifier: pkce.verifier, clientID: clientID)
     }
 
     func refresh(clientID: String, refreshToken: String) async throws -> OAuthTokenResponse {
-        try await postTokenForm([
+        if let refreshOverride {
+            return try await refreshOverride(clientID, refreshToken)
+        }
+        return try await postTokenForm([
             "grant_type": "refresh_token",
             "refresh_token": refreshToken,
             "client_id": clientID,
@@ -239,8 +259,11 @@ struct OAuthPKCEClient: Sendable {
 }
 
 /// Ephemeral loopback HTTP listener used only during the OAuth login flow.
-private final class LoopbackCallbackServer: @unchecked Sendable {
+final class LoopbackCallbackServer: @unchecked Sendable {
+    private static let maxRequestBytes = 16_384
+
     private let port: NWEndpoint.Port
+    private let expectedState: String
     private let queue = DispatchQueue(label: "com.picospot.oauth-loopback")
     private let lock = NSLock()
     private var listener: NWListener?
@@ -249,8 +272,9 @@ private final class LoopbackCallbackServer: @unchecked Sendable {
     private var bufferedResult: Result<URL, Error>?
     private var cancelled = false
 
-    init(port: NWEndpoint.Port) {
+    init(port: NWEndpoint.Port, expectedState: String) {
         self.port = port
+        self.expectedState = expectedState
     }
 
     func start() async throws {
@@ -392,36 +416,72 @@ private final class LoopbackCallbackServer: @unchecked Sendable {
 
     private func handle(connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, error in
+        receiveRequest(on: connection, buffer: Data())
+    }
+
+    private func receiveRequest(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: Self.maxRequestBytes) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
             if let error {
-                self?.finish(.failure(OAuthError.listenerFailed(error.localizedDescription)))
-                return
-            }
-            guard let data, let request = String(data: data, encoding: .utf8) else {
-                self?.sendResponse(on: connection, status: "400 Bad Request", body: "<h1>Bad Request</h1>")
-                self?.finish(.failure(OAuthError.missingCode))
+                self.finish(.failure(OAuthError.listenerFailed(error.localizedDescription)))
                 return
             }
 
-            let firstLine = request.split(separator: "\r\n", maxSplits: 1).first.map(String.init) ?? ""
-            let parts = firstLine.split(separator: " ")
-            let path = parts.count >= 2 ? String(parts[1]) : "/"
+            var buffer = buffer
+            if let data {
+                buffer.append(data)
+            }
 
-            guard let components = URLComponents(string: "http://127.0.0.1:8898\(path)"),
-                  components.path == "/login",
-                  let callbackURL = components.url else {
-                self?.sendResponse(on: connection, status: "404 Not Found", body: "<h1>Not Found</h1>")
+            guard buffer.count <= Self.maxRequestBytes else {
+                self.sendResponse(on: connection, status: "400 Bad Request", body: "<h1>Bad Request</h1>")
                 return
             }
 
-            let body = """
-            <!doctype html><html><head><meta charset="utf-8"><title>PicoSpot</title></head>\
-            <body style="font-family:-apple-system,sans-serif;text-align:center;padding-top:20vh">\
-            <h2>Signed in to PicoSpot</h2><p>You can close this tab and return to the app.</p></body></html>
-            """
-            self?.sendResponse(on: connection, status: "200 OK", body: body)
-            self?.finish(.success(callbackURL))
+            if let lineEnd = buffer.range(of: Data([0x0D, 0x0A])) {
+                let lineData = buffer.subdata(in: buffer.startIndex..<lineEnd.lowerBound)
+                guard let firstLine = String(data: lineData, encoding: .utf8) else {
+                    self.sendResponse(on: connection, status: "400 Bad Request", body: "<h1>Bad Request</h1>")
+                    return
+                }
+                self.processRequestLine(firstLine, on: connection)
+                return
+            }
+
+            if isComplete {
+                self.sendResponse(on: connection, status: "400 Bad Request", body: "<h1>Bad Request</h1>")
+                return
+            }
+
+            self.receiveRequest(on: connection, buffer: buffer)
         }
+    }
+
+    private func processRequestLine(_ firstLine: String, on connection: NWConnection) {
+        let parts = firstLine.split(separator: " ")
+        let path = parts.count >= 2 ? String(parts[1]) : "/"
+
+        guard let components = URLComponents(string: "http://127.0.0.1:8898\(path)"),
+              components.path == "/login",
+              let callbackURL = components.url else {
+            sendResponse(on: connection, status: "404 Not Found", body: "<h1>Not Found</h1>")
+            return
+        }
+
+        let state = components.queryItems?.first(where: { $0.name == "state" })?.value
+        guard state == expectedState else {
+            // Reject stray/mismatched callbacks without ending the login flow;
+            // keep the listener alive for the legitimate callback.
+            sendResponse(on: connection, status: "400 Bad Request", body: "<h1>Bad Request</h1>")
+            return
+        }
+
+        let body = """
+        <!doctype html><html><head><meta charset="utf-8"><title>PicoSpot</title></head>\
+        <body style="font-family:-apple-system,sans-serif;text-align:center;padding-top:20vh">\
+        <h2>Signed in to PicoSpot</h2><p>You can close this tab and return to the app.</p></body></html>
+        """
+        sendResponse(on: connection, status: "200 OK", body: body)
+        finish(.success(callbackURL))
     }
 
     private func sendResponse(on connection: NWConnection, status: String, body: String) {
