@@ -2,12 +2,165 @@ import AppKit
 import Darwin
 import MediaPlayer
 
+/// Pure decision helper for the macOS transient-popover click race.
+///
+/// Clicking the menu bar icon while a `.transient` popover is open closes the
+/// popover as an outside-click and then delivers the button click. Without a
+/// guard the click would immediately reopen the popover. If the popover closed
+/// within `raceWindow` seconds, a status-button click is treated as the tail of
+/// that dismissal. Hotkey toggles are exempt from the guard.
+struct PopoverToggleGuard: Equatable, Sendable {
+    let raceWindow: TimeInterval
+
+    init(raceWindow: TimeInterval = 0.2) {
+        self.raceWindow = raceWindow
+    }
+
+    func isRecentDismissal(lastCloseDate: Date?, now: Date) -> Bool {
+        guard let lastCloseDate else { return false }
+        let elapsed = now.timeIntervalSince(lastCloseDate)
+        return elapsed >= 0 && elapsed < raceWindow
+    }
+
+    func allowsToggle(isShown: Bool, fromStatusButton: Bool, lastCloseDate: Date?, now: Date) -> Bool {
+        if isShown { return true }
+        guard fromStatusButton else { return true }
+        return !isRecentDismissal(lastCloseDate: lastCloseDate, now: now)
+    }
+}
+
+/// Plain-language notice for a global hotkey that could not be registered.
+enum HotkeyConflictNotice {
+    static func message(shortcut: String) -> String {
+        "\(shortcut) is already in use by another app or Siri. Click the menu bar icon instead."
+    }
+}
+
+/// Coalesces rapid like/unlike toggles on the same track into a single trailing
+/// API mutation. Each pending track keeps its desired state, the confirmed
+/// baseline for rollback, and a generation token so stale tasks can never win.
+@MainActor
+final class LikeCoalescer {
+    typealias Mutation = @MainActor (_ trackID: String, _ desired: Bool) async -> Bool
+
+    struct Result: Equatable {
+        let trackID: String
+        let desired: Bool
+        let baseline: Bool
+        let succeeded: Bool
+        let generation: Int
+    }
+
+    private struct Pending {
+        var desired: Bool
+        let baseline: Bool
+        var completions: [(Bool) -> Void]
+        var mutation: Mutation
+        var onResult: (Result) -> Void
+        var generation: Int
+        var task: Task<Void, Never>?
+    }
+
+    private let debounce: Duration
+    private var pending: [String: Pending] = [:]
+    private var latestGeneration: [String: Int] = [:]
+    private var nextGeneration = 0
+
+    struct Dispatch: Equatable {
+        let trackID: String
+        let desired: Bool
+    }
+
+    /// Test hooks: counts API mutations actually dispatched.
+    private(set) var dispatchCount = 0
+    private(set) var lastDispatched: Dispatch?
+
+    init(debounce: Duration = .milliseconds(250)) {
+        self.debounce = debounce
+    }
+
+    func baseline(for trackID: String) -> Bool? {
+        pending[trackID]?.baseline
+    }
+
+    func isLatest(trackID: String, generation: Int) -> Bool {
+        latestGeneration[trackID] == generation
+    }
+
+    func request(trackID: String,
+                 desired: Bool,
+                 baseline: Bool,
+                 completion: @escaping (Bool) -> Void = { _ in },
+                 mutation: @escaping Mutation,
+                 onResult: @escaping (Result) -> Void = { _ in }) {
+        nextGeneration += 1
+        let generation = nextGeneration
+        latestGeneration[trackID] = generation
+
+        var state = pending[trackID] ?? Pending(
+            desired: desired,
+            baseline: baseline,
+            completions: [],
+            mutation: mutation,
+            onResult: onResult,
+            generation: generation,
+            task: nil
+        )
+        state.task?.cancel()
+        state.desired = desired
+        state.completions.append(completion)
+        state.mutation = mutation
+        state.onResult = onResult
+        state.generation = generation
+
+        let delay = debounce
+        state.task = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            await self?.flush(trackID: trackID, generation: generation)
+        }
+        pending[trackID] = state
+    }
+
+    private func flush(trackID: String, generation: Int) async {
+        guard let state = pending[trackID], state.generation == generation else { return }
+        pending[trackID] = nil
+        dispatchCount += 1
+        lastDispatched = Dispatch(trackID: trackID, desired: state.desired)
+
+        let succeeded = await state.mutation(trackID, state.desired)
+        for completion in state.completions {
+            completion(succeeded)
+        }
+        state.onResult(Result(
+            trackID: trackID,
+            desired: state.desired,
+            baseline: state.baseline,
+            succeeded: succeeded,
+            generation: state.generation
+        ))
+    }
+
+    func cancelAll() {
+        for state in pending.values {
+            state.task?.cancel()
+        }
+        pending.removeAll()
+        latestGeneration.removeAll()
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let artworkCache = ArtworkCache.shared
     private let auth: AuthManager
     private let api: SpotifyWebAPIClient
     private let mediaKeys = MediaKeyController()
+    private let likeCoalescer = LikeCoalescer()
+    private let popoverToggleGuard = PopoverToggleGuard()
 
     private var engine: EngineBridge?
     private var statusBar: StatusBarController!
@@ -30,6 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case needsKey, pairing, error(String)
     }
     private var engineNotice: EngineNotice?
+    private var hotkeyConflictNotice: String?
+    private var lastPopoverCloseDate: Date?
     private var soloistFound: Bool {
         EngineConfiguration.default.binaryURL != nil || EngineBridge.findSoloistBinary() != nil
     }
@@ -52,29 +207,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         statusBar = StatusBarController()
-        statusBar.onTogglePopover = { [weak self] in self?.togglePopover() }
+        statusBar.onTogglePopover = { [weak self] in self?.togglePopover(fromStatusButton: true) }
         statusBar.onPlayPause = { [weak self] in self?.engine?.playPause() }
         statusBar.onPrevious = { [weak self] in self?.engine?.previous() }
         statusBar.onNext = { [weak self] in self?.engine?.next() }
         statusBar.onCopyDiagnostics = { [weak self] in self?.copyDiagnostics() }
-        statusBar.onReconnectEngine = { [weak self] in
-            self?.disconnectEngine()
-            Task { [weak self] in await self?.startSoloistIfConfigured() }
-        }
+        statusBar.onReconnectEngine = { [weak self] in self?.reconnectEngine() }
         statusBar.onSetSoloistKey = { [weak self] in self?.promptForSoloistAPIKey() }
         statusBar.onSignOut = { [weak self] in self?.forceSignOut(message: nil, preserveClientID: false) }
+        statusBar.onSignInAgain = { [weak self] in
+            guard let self else { return }
+            self.popoverVC.showOnboarding()
+            if self.popover.isShown {
+                self.popoverVC.focusSearch()
+            } else {
+                self.showPopover()
+            }
+        }
         statusBar.onQuit = { NSApp.terminate(nil) }
         statusBar.setSignedIn(false)
 
         let hotkey = GlobalHotkeyManager()
-        hotkey.onHotkey = { [weak self] in self?.togglePopover() }
+        hotkey.onHotkey = { [weak self] in self?.togglePopover(fromStatusButton: false) }
         self.hotkey = hotkey
+        if hotkey.hasConflict {
+            let notice = HotkeyConflictNotice.message(shortcut: hotkey.shortcutDisplayString)
+            hotkeyConflictNotice = notice
+            fputs("[PicoSpot] \(notice)\n", stderr)
+        }
 
         popoverVC = PopoverViewController(api: api, artworkCache: artworkCache, actions: makeActions())
         popoverVC.loadViewIfNeeded()
         let found = soloistFound
         popoverVC.setSoloistBinaryMissing(!found)
-        statusBar.setEngineStatus(found ? "Disconnected" : "Soloist Missing")
+        statusBar.setEngineState(found ? .idle : .missing)
         popover.contentViewController = popoverVC
         popover.contentSize = NSSize(width: 340, height: 480)
         popover.behavior = .transient
@@ -117,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         likedCheckTask?.cancel()
         likedCheckTask = nil
         likedGeneration += 1
+        likeCoalescer.cancelAll()
         artworkTask?.cancel()
         popoverVC.handlePopoverClosed()
         engine?.shutdown()
@@ -134,12 +301,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         mediaKeys.onNext = { [weak self] in self?.engine?.next() ?? false }
         mediaKeys.onPrevious = { [weak self] in self?.engine?.previous() ?? false }
         mediaKeys.onSeek = { [weak self] ms in self?.seek(to: ms) ?? false }
+        mediaKeys.onToggleLike = { [weak self] in
+            guard let self, let trackID = self.currentTrack?.trackID else { return false }
+            let desired = !self.isLiked
+            self.setSaved(trackID: trackID, saved: desired)
+            return desired
+        }
+        mediaKeys.onSetShuffle = { [weak self] enabled in
+            guard let self else { return false }
+            self.setShuffle(enabled)
+            return true
+        }
+        mediaKeys.onSetRepeat = { [weak self] mode in
+            guard let self else { return false }
+            self.setRepeat(mode)
+            return true
+        }
     }
 
     private func makeActions() -> PopoverActions {
         PopoverActions(
             onSignIn: { [weak self] clientID, soloistKey in
                 self?.beginSignIn(clientID: clientID, soloistAPIKey: soloistKey)
+            },
+            onCancelSignIn: { [weak self] in
+                guard let self else { return }
+                self.signInTask?.cancel()
+                self.signInTask = nil
+                self.signInGeneration += 1
+                self.popoverVC.setOnboardingBusy(false)
             },
             onPlayTrack: { [weak self] track, contextURI, uris, onFailure in
                 self?.playTrack(track, contextURI: contextURI, uris: uris, onFailure: onFailure)
@@ -215,7 +405,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard !Task.isCancelled, self.signInGeneration == generation else { return }
                 self.signInTask = nil
                 self.isSignedIn = true
+                self.statusBar.setSessionExpired(false)
                 self.statusBar.setSignedIn(true)
+                self.popoverVC.clearOnboardingDraft()
                 self.popoverVC.setOnboardingBusy(false)
                 self.popoverVC.showMain()
                 await self.startSoloistIfConfigured()
@@ -227,7 +419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 guard self.signInGeneration == generation else { return }
                 self.signInTask = nil
                 self.popoverVC.setOnboardingBusy(false)
-                self.popoverVC.showOnboardingError(error.localizedDescription)
+                self.popoverVC.showOnboardingError(ErrorPresenter.presentOAuth(error).message)
             }
         }
     }
@@ -244,22 +436,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         """
         NSPasteboard.general.clearContents()
         if NSPasteboard.general.setString(summary, forType: .string), popover.isShown {
-            popoverVC.showInfo("Diagnostics copied", autoDismissSeconds: 1.8)
+            popoverVC.showToast("Diagnostics copied", autoDismissSeconds: 1.8)
+        }
+    }
+
+    private func reconnectEngine() {
+        disconnectEngine()
+        Task { [weak self] in
+            await self?.startSoloistIfConfigured()
         }
     }
 
     private func showEngineNotice() {
         switch engineNotice {
         case .needsKey:
-            popoverVC.showInfo("Add a Soloist API key to play music.", actionTitle: "Set Key…") { [weak self] in
+            popoverVC.showPersistentNotice(
+                "Add a Soloist API key to play music.",
+                style: .info,
+                actionTitle: "Set Key…"
+            ) { [weak self] in
                 self?.promptForSoloistAPIKey()
             }
         case .pairing:
-            popoverVC.showInfo("Open Spotify on your phone once and select \"PicoSpot\" in Connect devices to pair audio.")
+            popoverVC.showPersistentNotice(
+                "Open Spotify on your phone once and select \"PicoSpot\" in Connect devices to pair audio.",
+                style: .info
+            )
         case .error(let message):
-            popoverVC.showError(message)
+            guard !message.isEmpty else {
+                popoverVC.clearPersistentNotice()
+                return
+            }
+            if isSignedIn, soloistFound {
+                popoverVC.showPersistentNotice(message, actionTitle: "Reconnect") { [weak self] in
+                    self?.reconnectEngine()
+                }
+            } else {
+                popoverVC.showPersistentNotice(message)
+            }
         case nil:
-            popoverVC.showError("")
+            popoverVC.clearPersistentNotice()
         }
     }
 
@@ -271,8 +487,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         positionMs = 0
         popoverVC.setPlaybackState(.stopped, positionMs: 0, durationMs: durationMs)
         mediaKeys.setPlaybackState(.stopped)
-        statusBar.setPlaying(false)
-        statusBar.setEngineStatus(soloistFound ? "Disconnected" : "Soloist Missing")
+        mediaKeys.clear()
+        statusBar.setPlaybackState(.stopped)
+        statusBar.setEngineState(soloistFound ? .idle : .missing)
     }
 
     private func startSoloistIfConfigured() async {
@@ -282,7 +499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         guard soloistFound else {
-            statusBar.setEngineStatus("Soloist Missing")
+            statusBar.setEngineState(.missing)
             popoverVC.setSoloistBinaryMissing(true)
             engineNotice = .error("Install Soloist to enable playback.")
             showEngineNotice()
@@ -293,14 +510,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             showEngineNotice()
             engine?.start(apiKey: key)
         } else {
-            statusBar.setEngineStatus("Disconnected")
+            statusBar.setEngineState(.idle)
             engineNotice = .needsKey
             showEngineNotice()
         }
     }
 
     private func promptForSoloistAPIKey() {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let alert = NSAlert()
         alert.messageText = "Spotify Soloist API Key"
         alert.informativeText = "Generate a free Soloist API Key at developer.spotify.com/dashboard (Premium required) and paste it below:"
@@ -322,7 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 try await self.auth.saveSoloistAPIKey(key)
                 await self.startSoloistIfConfigured()
             } catch {
-                self.popoverVC.showError(error.localizedDescription)
+                self.popoverVC.showError(ErrorPresenter.present(error).message)
             }
         }
     }
@@ -343,12 +560,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         likedCheckTask?.cancel()
         likedCheckTask = nil
         likedGeneration += 1
+        likeCoalescer.cancelAll()
         artworkTask?.cancel()
         artworkTask = nil
 
         disconnectEngine()
         statusBar.setSignedIn(false)
-        statusBar.setPlaying(false)
+        statusBar.setSessionExpired(preserveClientID)
+        statusBar.setPlaybackState(.stopped)
         statusBar.updateNowPlaying(title: nil, artist: nil)
         mediaKeys.clear()
         artworkCache.clearAll()
@@ -392,28 +611,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .connectionChanged(let state, let device):
             switch state {
             case .connected:
-                statusBar.setEngineStatus(soloistLoggedIn ? "Connected" : "Connected (Pairing…)")
+                statusBar.setEngineState(soloistLoggedIn ? .connected : .pairing)
                 if let device, !device.isEmpty {
                     deviceID = device
                 }
             case .connecting:
-                statusBar.setEngineStatus("Connecting…")
+                statusBar.setEngineState(.connecting)
                 soloistLoggedIn = false
                 deviceID = nil
             case .disconnected:
-                statusBar.setEngineStatus(soloistFound ? "Disconnected" : "Soloist Missing")
+                statusBar.setEngineState(soloistFound ? .idle : .missing)
                 deviceID = nil
                 soloistLoggedIn = false
                 playbackState = .stopped
                 positionMs = 0
                 popoverVC.setPlaybackState(.stopped, positionMs: 0, durationMs: durationMs)
                 mediaKeys.setPlaybackState(.stopped)
-                statusBar.setPlaying(false)
+                mediaKeys.clear()
+                statusBar.setPlaybackState(.stopped)
             }
 
         case .authStateChanged(let loggedIn):
             soloistLoggedIn = loggedIn
-            statusBar.setEngineStatus(loggedIn ? "Connected" : "Connected (Pairing…)")
+            statusBar.setEngineState(loggedIn ? .connected : .pairing)
             if isSignedIn {
                 engineNotice = loggedIn ? nil : .pairing
                 showEngineNotice()
@@ -438,15 +658,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             currentTrack = track
             durationMs = track.durationMs
             positionMs = 0
-            isLiked = false
+            let initialLiked = popoverVC.isKnownSavedTrack(uri: track.uri) ?? false
+            isLiked = initialLiked
             likedCheckTask?.cancel()
             likedCheckTask = nil
             likedGeneration += 1
             popoverVC.setNowPlayingTrack(track)
-            popoverVC.setLiked(false)
+            popoverVC.setLiked(initialLiked)
             statusBar.updateNowPlaying(title: track.title, artist: track.artist)
-            mediaKeys.updateTrack(track)
-            loadArtwork(for: track)
+            loadArtwork(for: track, initialLiked: initialLiked)
             checkLiked(track: track)
 
         case .positionSync(let position, let duration):
@@ -466,18 +686,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             shuffle = newShuffle
             repeatMode = newRepeat
             popoverVC.setShuffleRepeat(shuffle: newShuffle, repeatMode: newRepeat)
+            mediaKeys.setShuffle(newShuffle)
+            mediaKeys.setRepeatMode(newRepeat)
 
-        case .deviceChanged:
-            break
+        case .deviceChanged(let deviceName, let isActive):
+            popoverVC.setActiveDeviceName(isActive ? "This Mac" : deviceName)
+            if !isActive,
+               let deviceName,
+               !deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                popoverVC.showToast("Playing on \(deviceName). Playback stays on that device.", autoDismissSeconds: 3.5)
+            }
 
         case .error(let code, let message):
-            statusBar.setEngineStatus(soloistFound ? "Engine Error" : "Soloist Missing")
+            let presented = ErrorPresenter.presentEngineError(code: code, rawMessage: message)
+            statusBar.setEngineState(.error(presented.message))
             fputs("[PicoSpot] engine error (\(code)): \(message)\n", stderr)
             if isSignedIn {
-                engineNotice = .error(message)
-                popoverVC.showError(message)
+                engineNotice = .error(presented.message)
+                showEngineNotice()
             } else {
-                popoverVC.showOnboardingError(message)
+                popoverVC.showOnboardingError(presented.message)
             }
         }
     }
@@ -547,14 +775,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func seek(to ms: UInt32) -> Bool {
         positionMs = ms
         let sent = engine?.seek(positionMs: ms) ?? false
-        mediaKeys.setPosition(ms, durationMs: durationMs)
+        mediaKeys.setPosition(ms, durationMs: durationMs, force: true)
         return sent
     }
 
+    private func setShuffle(_ enabled: Bool) {
+        shuffle = enabled
+        popoverVC.setShuffleRepeat(shuffle: enabled, repeatMode: repeatMode)
+        mediaKeys.setShuffle(enabled)
+        engine?.setShuffle(enabled)
+    }
+
     private func toggleShuffle() {
-        shuffle.toggle()
-        popoverVC.setShuffleRepeat(shuffle: shuffle, repeatMode: repeatMode)
-        engine?.setShuffle(shuffle)
+        setShuffle(!shuffle)
+    }
+
+    private func setRepeat(_ mode: RepeatMode) {
+        repeatMode = mode
+        popoverVC.setShuffleRepeat(shuffle: shuffle, repeatMode: mode)
+        mediaKeys.setRepeatMode(mode)
+        engine?.setRepeat(mode)
     }
 
     private func cycleRepeat() {
@@ -564,9 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case .context: next = .track
         case .track: next = .off
         }
-        repeatMode = next
-        popoverVC.setShuffleRepeat(shuffle: shuffle, repeatMode: next)
-        engine?.setRepeat(next)
+        setRepeat(next)
     }
 
     private func addToQueue(_ track: SpotifyTrack) {
@@ -575,10 +813,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 try await api.addToQueue(uri: track.uri, deviceID: deviceID)
                 guard let self, self.isSignedIn, self.popover.isShown else { return }
                 self.popoverVC.refreshQueueIfVisible()
-                self.popoverVC.showInfo("Added to queue", autoDismissSeconds: 1.8)
+                self.popoverVC.showToast("Added to queue", autoDismissSeconds: 1.8)
             } catch {
                 guard let self, self.isSignedIn, self.popover.isShown else { return }
-                self.popoverVC.showError(error.localizedDescription)
+                self.popoverVC.showError(ErrorPresenter.present(error).message)
             }
         }
     }
@@ -602,35 +840,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         likedCheckTask?.cancel()
         likedCheckTask = nil
         likedGeneration += 1
-        let previous = isLiked
+
         let isCurrent = currentTrack?.trackID == trackID
+        let baseline: Bool
+        if let pendingBaseline = likeCoalescer.baseline(for: trackID) {
+            baseline = pendingBaseline
+        } else if isCurrent {
+            baseline = isLiked
+        } else {
+            baseline = popoverVC.isKnownSavedTrack(uri: "spotify:track:\(trackID)") ?? false
+        }
         if isCurrent {
             isLiked = saved
             popoverVC.setLiked(saved)
+            mediaKeys.setLiked(saved)
         }
-        Task { [weak self, api] in
-            do {
-                if saved {
-                    try await api.likeTrack(trackID: trackID)
-                } else {
-                    try await api.unlikeTrack(trackID: trackID)
+        likeCoalescer.request(
+            trackID: trackID,
+            desired: saved,
+            baseline: baseline,
+            completion: completion,
+            mutation: { [weak self] trackID, desired in
+                guard let self else { return false }
+                do {
+                    if desired {
+                        try await self.api.likeTrack(trackID: trackID)
+                    } else {
+                        try await self.api.unlikeTrack(trackID: trackID)
+                    }
+                    return true
+                } catch {
+                    if self.isSignedIn, self.popover.isShown {
+                        self.popoverVC.showError(ErrorPresenter.present(error).message)
+                    }
+                    return false
                 }
-                completion(true)
-                guard let self, self.isSignedIn else { return }
-                self.popoverVC.invalidateLikedSongsCache()
-                if self.popover.isShown {
-                    self.popoverVC.showInfo(saved ? "Added to Liked Songs" : "Removed from Liked Songs",
-                                            autoDismissSeconds: 1.8)
-                }
-            } catch {
-                completion(false)
-                guard let self, self.isSignedIn else { return }
-                if isCurrent, self.currentTrack?.trackID == trackID, self.isLiked == saved {
-                    self.isLiked = previous
-                    self.popoverVC.setLiked(previous)
-                }
-                if self.popover.isShown { self.popoverVC.showError(error.localizedDescription) }
+            },
+            onResult: { [weak self] result in
+                self?.handleLikeMutationResult(result)
             }
+        )
+    }
+
+    private func handleLikeMutationResult(_ result: LikeCoalescer.Result) {
+        guard isSignedIn,
+              likeCoalescer.isLatest(trackID: result.trackID, generation: result.generation) else {
+            return
+        }
+        if result.succeeded {
+            popoverVC.invalidateLikedSongsCache()
+            if currentTrack?.trackID == result.trackID {
+                mediaKeys.setLiked(result.desired)
+            }
+            guard !result.desired, popover.isShown else { return }
+            popoverVC.showToast(
+                "Removed from Liked Songs",
+                actionTitle: "Undo",
+                action: { [weak self] in
+                    self?.setSaved(trackID: result.trackID, saved: true)
+                },
+                autoDismissSeconds: 6.0
+            )
+        } else if currentTrack?.trackID == result.trackID {
+            isLiked = result.baseline
+            popoverVC.setLiked(result.baseline)
+            mediaKeys.setLiked(result.baseline)
         }
     }
 
@@ -641,6 +915,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let generation = likedGeneration
         guard let trackID = track.trackID else {
             popoverVC.setLiked(false)
+            mediaKeys.setLiked(false)
             return
         }
         likedCheckTask = Task { [weak self] in
@@ -652,16 +927,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                       self.currentTrack?.trackID == trackID else { return }
                 self.isLiked = liked
                 self.popoverVC.setLiked(liked)
+                self.mediaKeys.setLiked(liked)
             } catch {
                 // Non-fatal: heart simply stays unset if the API is unavailable.
             }
         }
     }
 
-    private func loadArtwork(for track: EngineTrack) {
+    private func loadArtwork(for track: EngineTrack, initialLiked: Bool) {
         artworkTask?.cancel()
         artworkTask = nil
-        mediaKeys.setArtwork(nil)
         popoverVC.setNowPlayingArtwork(nil)
 
         let url: URL? = track.artworkURL.isEmpty ? nil : URL(string: track.artworkURL)
@@ -669,7 +944,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if !popover.isShown {
             artworkCache.purgeKeepingOnlyNowPlaying(artworkURL: url)
         }
-        guard let url else { return }
+        guard let url else {
+            mediaKeys.updateTrack(track, artwork: nil, isLiked: initialLiked)
+            return
+        }
+        let cached = artworkCache.cachedImage(for: url, maxPixelSize: 128)
+        mediaKeys.updateTrack(track, artwork: cached, isLiked: initialLiked)
+        if let cached {
+            popoverVC.setNowPlayingArtwork(cached)
+            return
+        }
         let cache = artworkCache
         artworkTask = Task { [weak self] in
             let image = await cache.image(for: url, maxPixelSize: 128)
@@ -682,7 +966,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: Popover
 
-    private func togglePopover() {
+    private func togglePopover(fromStatusButton: Bool = false) {
+        let now = Date()
+        guard popoverToggleGuard.allowsToggle(
+            isShown: popover.isShown,
+            fromStatusButton: fromStatusButton,
+            lastCloseDate: lastPopoverCloseDate,
+            now: now
+        ) else {
+            return
+        }
         if popover.isShown {
             closePopover()
         } else {
@@ -693,8 +986,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func showPopover() {
         guard let button = statusBar.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        NSApp.activate(ignoringOtherApps: true)
-        popoverVC.focusSearch()
+        NSApp.activate()
+        // `popoverWillShow` -> `handlePopoverWillShow()` owns focus assignment
+        // exactly once; don't focus here a second time.
+    }
+
+    private func showHotkeyConflictNoticeIfNeeded() {
+        guard let notice = hotkeyConflictNotice, isSignedIn else { return }
+        hotkeyConflictNotice = nil
+        popoverVC.showToast(notice, autoDismissSeconds: 5.0)
     }
 
     private func closePopover() {
@@ -702,12 +1002,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.performClose(nil)
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !popover.isShown {
+            showPopover()
+        }
+        return false
+    }
+
     func popoverWillShow(_ notification: Notification) {
         popoverVC.handlePopoverWillShow()
-        if isSignedIn, engineNotice != nil { showEngineNotice() }
+        if isSignedIn, engineNotice != nil {
+            showEngineNotice()
+        } else {
+            showHotkeyConflictNoticeIfNeeded()
+        }
     }
 
     func popoverDidClose(_ notification: Notification) {
+        lastPopoverCloseDate = Date()
         popoverVC.handlePopoverClosed()
     }
 }
