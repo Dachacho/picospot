@@ -1,414 +1,468 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fast, zero-dependency, parallel mutation testing runner for PicoSpot's core logic.
-# Uses persistent isolated worker workspaces under `app/.build/mutate-workers/` so:
-#   - the working tree (`app/Sources`, `app/Tests`) is never mutated,
-#   - incremental SwiftPM build artifacts are reused across runs (and CI cache),
-#   - mutants run in parallel across worker pools with targeted `--filter` runs
-#     (falling back to the full test suite only if a targeted filter passes).
+# Mutant Schemata runner for PicoSpot's core invariants.
+# Compiles ALL mutants into ONE isolated build under `app/.build/mutate-schemata/`,
+# each gated by `PICOSPOT_MUTANT=<id>`, then executes all mutants in parallel via
+# `swift test --skip-build --filter <targeted_test>` (with automatic full-suite
+# fallback before reporting SURVIVED).
+#
+# Guarantees:
+#   - Working tree (`app/Sources`, `app/Tests`) is never modified.
+#   - Baseline tests are verified on the schemata binary with `PICOSPOT_MUTANT` unset.
+#   - Every mutant runs in its own isolated OS process with only its branch active.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT_DIR/app"
-WORKERS_ROOT="$APP_DIR/.build/mutate-workers"
+SCHEMATA_DIR="$APP_DIR/.build/mutate-schemata"
 
-echo "=== PicoSpot Mutation Testing ==="
+# Clean up legacy multi-worker directories so CI cache stays lean.
+rm -rf "$APP_DIR/.build/mutate-workers"
 
-echo "Running baseline swift test..."
-if [[ "${SWIFTPM_DISABLE_SANDBOX:-0}" == "1" ]]; then
-    (cd "$APP_DIR" && swift test --disable-sandbox --quiet) || {
-        echo "[ERROR] Baseline tests failed before mutation testing!"
-        exit 1
-    }
-else
-    (cd "$APP_DIR" && swift test --quiet) || {
-        echo "[ERROR] Baseline tests failed before mutation testing!"
-        exit 1
-    }
-fi
+echo "=== PicoSpot Mutation Testing (Mutant Schemata) ==="
 
-python3 - "$APP_DIR" "$WORKERS_ROOT" "${SWIFTPM_DISABLE_SANDBOX:-0}" <<'EOF'
+python3 - "$APP_DIR" "$SCHEMATA_DIR" "${SWIFTPM_DISABLE_SANDBOX:-0}" "${MUTATE_SKIP_BASELINE:-0}" <<'EOF'
 import concurrent.futures
 import os
-import shutil
 import subprocess
 import sys
 import time
 from collections import defaultdict
 
 app_dir = sys.argv[1]
-workers_root = sys.argv[2]
+schemata_dir = sys.argv[2]
 disable_sandbox = sys.argv[3] == "1"
+skip_baseline = sys.argv[4] == "1"
 swift_flags = ["--disable-sandbox"] if disable_sandbox else []
 
-# (name, rel_path, target, replacement, test_filter)
-# Targeted mutations covering critical protocol, API, auth, and model invariants.
-# Each mutant runs its targeted test filter first; if it unexpectedly passes, it
-# falls back to the full test suite before reporting SURVIVED.
+# (id, name, rel_path, target, schemata_replacement, test_filter)
+# Each schemata replacement uses `__isMutant(id)` so when PICOSPOT_MUTANT is unset
+# the binary executes 100% original code, and when PICOSPOT_MUTANT=<id> is set
+# only that single mutant branch is active.
 MUTANTS = [
     (
+        1,
         "Soloist: drop options_changed handler",
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         'case "options_changed":',
-        'case "options_changed_MUTATED":',
+        'case "options_changed" where !__isMutant(1):',
         "EngineBridgeLifecycleTests|EngineBridgeIntegrationTests",
     ),
     (
+        2,
         "Soloist: default missing playback_changed position to 0",
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         'let posMs = uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"])',
-        'let posMs: UInt32? = uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0',
+        'let posMs: UInt32? = __isMutant(2) ? (uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0) : (uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]))',
         "EngineBridgeLifecycleTests|EngineBridgeIntegrationTests",
     ),
     (
+        3,
         "Soloist: invert auth_state logged_in flag",
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         "loggedIn = flag",
-        "loggedIn = !flag",
+        "loggedIn = __isMutant(3) ? !flag : flag",
         "EngineBridgeLifecycleTests",
     ),
     (
+        4,
         "Soloist: break volume clamping upper bound",
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         "let clamped = max(0, min(100, percent))",
-        "let clamped = max(0, min(90, percent))",
+        "let clamped = max(0, min(__isMutant(4) ? 90 : 100, percent))",
         "EngineBridgeLifecycleTests",
     ),
     (
+        5,
         "EngineBridge: disable .device_id fallback",
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         "if deviceID == nil || deviceID?.isEmpty == true {",
-        "if false {",
+        "if !__isMutant(5) && (deviceID == nil || deviceID?.isEmpty == true) {",
         "EngineBridgeIntegrationTests",
     ),
     (
+        6,
         "EngineBridge: disable stale soloist.pid cleanup",
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         "Self.terminateStaleSoloistIfNeeded(dataDir: configuration.dataDir)",
-        "// MUTATED: skipped stale soloist cleanup",
+        "if !__isMutant(6) { Self.terminateStaleSoloistIfNeeded(dataDir: configuration.dataDir) }",
         "EngineBridgeIntegrationTests/staleSoloistProcessIsTerminatedBeforeLaunch",
     ),
     (
+        7,
         "WebAPI: violate 2026 search limit=10 cap",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         'URLQueryItem(name: "limit", value: "10")',
-        'URLQueryItem(name: "limit", value: "20")',
+        'URLQueryItem(name: "limit", value: __isMutant(7) ? "20" : "10")',
         "SpotifyModelsTests|SpotifyWebAPIClientRetryTests",
     ),
     (
+        8,
         "WebAPI: violate 2026 artist albums limit=10 cap",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         'URLQueryItem(name: "include_groups", value: "album,single"),\n            // 2026 Web API rejects limits above 10 on artist albums with HTTP 400 "Invalid limit".\n            URLQueryItem(name: "limit", value: "10"),',
-        'URLQueryItem(name: "include_groups", value: "album,single"),\n            URLQueryItem(name: "limit", value: "20"),',
+        'URLQueryItem(name: "include_groups", value: "album,single"),\n            URLQueryItem(name: "limit", value: __isMutant(8) ? "20" : "10"),',
         "SpotifyModelsTests|SpotifyWebAPIClientRetryTests",
     ),
     (
+        9,
         "WebAPI: revert library contains to deprecated /me/tracks/contains",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         'baseURL.appendingPathComponent("v1/me/library/contains")',
-        'baseURL.appendingPathComponent("v1/me/tracks/contains")',
+        'baseURL.appendingPathComponent(__isMutant(9) ? "v1/me/tracks/contains" : "v1/me/library/contains")',
         "SpotifyModelsTests|SpotifyWebAPIClientRetryTests",
     ),
     (
+        10,
         "WebAPI: revert library mutation to deprecated /me/tracks",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         'baseURL.appendingPathComponent("v1/me/library")',
-        'baseURL.appendingPathComponent("v1/me/tracks")',
+        'baseURL.appendingPathComponent(__isMutant(10) ? "v1/me/tracks" : "v1/me/library")',
         "SpotifyModelsTests|SpotifyWebAPIClientRetryTests",
     ),
     (
+        11,
         "WebAPI: break 401 single-retry guard",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         "case 401 where !didRefresh:",
-        "case 401 where didRefresh:",
+        "case 401 where (__isMutant(11) ? didRefresh : !didRefresh):",
         "SpotifyWebAPIClientRetryTests",
     ),
     (
+        12,
         "WebAPI: disable 429 fast-fail for long Retry-After",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         "if rateLimitAttempts < 2, delay <= 5 {",
-        "if rateLimitAttempts < 2, delay <= 120 {",
+        "if rateLimitAttempts < 2, delay <= (__isMutant(12) ? 120 : 5) {",
         "SpotifyWebAPIClientRetryTests/rateLimited429WithLongRetryAfterFailsFast",
     ),
     (
+        13,
         "WebAPI: drop playlist from search types",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         'URLQueryItem(name: "type", value: "track,album,artist,playlist")',
-        'URLQueryItem(name: "type", value: "track,album,artist")',
+        'URLQueryItem(name: "type", value: __isMutant(13) ? "track,album,artist" : "track,album,artist,playlist")',
         "SpotifyModelsTests|SpotifyWebAPIClientRetryTests",
     ),
     (
+        14,
         "WebAPI: dump raw JSON instead of friendly error.message",
         "Sources/PicoSpot/API/SpotifyWebAPIClient.swift",
         "let detail = Self.friendlyErrorDetail(from: body)",
-        "let detail = body",
+        "let detail = __isMutant(14) ? body : Self.friendlyErrorDetail(from: body)",
         "SpotifyWebAPIClientRetryTests",
     ),
     (
+        15,
         "Models: drop 2026 playlist items.total decoding",
         "Sources/PicoSpot/API/SpotifyModels.swift",
         "if let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {",
-        "if false, let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {",
+        "if !__isMutant(15), let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {",
         "SpotifyModelsTests",
     ),
     (
+        16,
         "OAuth: break token expiry leeway boundary (<= -> <)",
         "Sources/PicoSpot/Auth/OAuthPKCEClient.swift",
         "return expiresAt.timeIntervalSince(now) <= leeway",
-        "return expiresAt.timeIntervalSince(now) < leeway",
+        "return __isMutant(16) ? (expiresAt.timeIntervalSince(now) < leeway) : (expiresAt.timeIntervalSince(now) <= leeway)",
         "OAuthTokenExpiryTests",
     ),
     (
+        17,
         "OAuth: break PKCE S256 base64url padding strip",
         "Sources/PicoSpot/Auth/OAuthPKCEClient.swift",
         '.replacingOccurrences(of: "=", with: "")',
-        '.replacingOccurrences(of: "=", with: "=")',
+        '.replacingOccurrences(of: "=", with: __isMutant(17) ? "=" : "")',
         "PKCETests",
     ),
     (
+        18,
         "Popover: reset position to 0 when playback_changed omits position",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "        if let positionMs {\n            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)",
-        "        currentPositionMs = positionMs ?? 0\n        if let positionMs {\n            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)",
+        "        if __isMutant(18) { currentPositionMs = positionMs ?? 0 }\n        if let positionMs {\n            currentPositionMs = min(positionMs, currentDurationMs > 0 ? currentDurationMs : positionMs)",
         "PopoverBehaviorTests/playbackChangedWithNilPositionPreservesCurrentPosition",
     ),
     (
+        19,
         "Popover: regress Spacebar play/pause when search is empty",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "if isEditingSearch && !searchField.stringValue.isEmpty {",
-        "if isEditingSearch {",
+        "if __isMutant(19) ? isEditingSearch : (isEditingSearch && !searchField.stringValue.isEmpty) {",
         "PopoverBehaviorTests/spacebarPlaysWhenSearchIsEmptyEvenWithSearchFocusedAndTypesSpaceWhenQueryExists",
     ),
     (
+        20,
         "Popover: drop library location preservation on popover close during search",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "resetBrowsingTasks(keepLocation: true)",
-        "resetBrowsingTasks(keepLocation: !isSearching)",
+        "resetBrowsingTasks(keepLocation: __isMutant(20) ? !isSearching : true)",
         "PopoverBehaviorTests/closingPopoverDuringSearchPurgesSearchButKeepsLikedLibraryDestination",
     ),
     (
+        21,
         "Popover: drop scroll-to-top reset when selecting first row",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "tableView.scrollRowToVisible(0)",
-        "// MUTATED: skip scroll reset",
+        "if !__isMutant(21) { tableView.scrollRowToVisible(0) }",
         "PopoverBehaviorTests/selectedFirstRowResetsScrollToTopAcrossListViewChanges",
     ),
     (
+        22,
         "Popover: skip optimistic loading state on track activation",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "nowPlaying.setPlaybackState(.loading)",
-        "// MUTATED: skip optimistic loading",
+        "if !__isMutant(22) { nowPlaying.setPlaybackState(.loading) }",
         "PopoverBehaviorTests/activatingTrackShowsImmediateLoadingState",
     ),
     (
+        23,
         "Popover: leave optimistic loading state stuck after failed playback",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "let onFailure: () -> Void = { [weak self] in\n            self?.revertOptimisticPlaybackState()\n        }",
-        "let onFailure: () -> Void = {}",
+        "let onFailure: () -> Void = { [weak self] in\n            if !__isMutant(23) { self?.revertOptimisticPlaybackState() }\n        }",
         "PopoverBehaviorTests/failedTrackActivationRestoresPreviousPlaybackState",
     ),
     (
+        24,
         "Popover: allow slow liked songs to overwrite opened playlist",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .liked {",
-        "if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.libraryDestination == .liked {",
+        "if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, (__isMutant(24) || self.playlistDetail == nil), self.libraryDestination == .liked {",
         "PopoverBehaviorTests/slowLikedSongsDoesNotOverwritePlaylistOpenedFromSearch",
     ),
     (
+        25,
         "Popover: show device transfer banner while popover is closed",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "guard !Task.isCancelled, let self, self.isPopoverVisible else { return }\n                self.showInfo(\"Switched to \\(device.name)\", autoDismissSeconds: 1.8)",
-        "guard !Task.isCancelled, let self else { return }\n                self.showInfo(\"Switched to \\(device.name)\", autoDismissSeconds: 1.8)",
+        "guard !Task.isCancelled, let self, (__isMutant(25) || self.isPopoverVisible) else { return }\n                self.showInfo(\"Switched to \\(device.name)\", autoDismissSeconds: 1.8)",
         "PopoverBehaviorTests/deviceTransferWhilePopoverClosedDoesNotShowBanner",
     ),
     (
+        26,
         "Popover: skip liked-state rollback when non-current like fails",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "controller?.revertLikedState(uri: track.uri, intendedSaved: true)",
-        "// MUTATED: skip rollback",
+        "if !__isMutant(26) { controller?.revertLikedState(uri: track.uri, intendedSaved: true) }",
         "PopoverBehaviorTests/failedLikeActionOnNonCurrentTrackRollsBackOptimisticState",
     ),
     (
+        27,
         "Popover: skip progress catch-up when reopening popover",
         "Sources/PicoSpot/UI/PopoverViewController.swift",
         "        installKeyMonitor()\n        advanceProgressToNow()",
-        "        installKeyMonitor()\n        // MUTATED: skip progress catch-up",
+        "        installKeyMonitor()\n        if !__isMutant(27) { advanceProgressToNow() }",
         "PopoverBehaviorTests/hiddenProgressCatchesUpAndClampsToDuration",
     ),
 ]
 
+RUNTIME_SWIFT = """import Foundation
 
-def sync_file(src: str, dst: str) -> None:
-    src_bytes = open(src, "rb").read()
-    if os.path.exists(dst):
+private let __activeMutantID: Int = Int(ProcessInfo.processInfo.environment["PICOSPOT_MUTANT"] ?? "") ?? 0
+
+@inline(__always)
+func __isMutant(_ id: Int) -> Bool {
+    __activeMutantID == id
+}
+"""
+
+
+def write_if_changed(path: str, content: bytes) -> None:
+    if os.path.exists(path):
         try:
-            if open(dst, "rb").read() == src_bytes:
+            if open(path, "rb").read() == content:
                 return
         except OSError:
             pass
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with open(dst, "wb") as f:
-        f.write(src_bytes)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(content)
 
-
-def sync_tree(src_root: str, dst_root: str) -> None:
-    os.makedirs(dst_root, exist_ok=True)
-    sync_file(os.path.join(src_root, "Package.swift"), os.path.join(dst_root, "Package.swift"))
-    for subdir in ("Sources", "Tests"):
-        src_sub = os.path.join(src_root, subdir)
-        dst_sub = os.path.join(dst_root, subdir)
-        expected_rel_files = set()
-        for dirpath, _, filenames in os.walk(src_sub):
-            rel_dir = os.path.relpath(dirpath, src_sub)
-            for fn in filenames:
-                if fn == ".DS_Store":
-                    continue
-                rel_file = fn if rel_dir == "." else os.path.join(rel_dir, fn)
-                expected_rel_files.add(rel_file)
-                sync_file(os.path.join(dirpath, fn), os.path.join(dst_sub, rel_file))
-        if os.path.isdir(dst_sub):
-            for dirpath, _, filenames in os.walk(dst_sub):
-                rel_dir = os.path.relpath(dirpath, dst_sub)
-                for fn in filenames:
-                    rel_file = fn if rel_dir == "." else os.path.join(rel_dir, fn)
-                    if rel_file not in expected_rel_files:
-                        os.remove(os.path.join(dirpath, fn))
-
-
-# Validate all mutant targets upfront before spinning up workers.
-originals = {}
-for idx, (name, rel_path, target, replacement, _flt) in enumerate(MUTANTS, 1):
-    if rel_path not in originals:
-        originals[rel_path] = open(os.path.join(app_dir, rel_path), "r", encoding="utf-8").read()
-    if target not in originals[rel_path]:
-        print(f"[{idx:02d}/{len(MUTANTS)}] [ERROR] Target not found in {rel_path}: {name}")
-        sys.exit(2)
-
-cpu_count = os.cpu_count() or 2
-default_workers = max(1, min(cpu_count, 4))
-num_workers = int(os.environ.get("MUTATE_WORKERS", str(default_workers)))
-num_workers = max(1, min(num_workers, len(MUTANTS)))
 
 t_start = time.monotonic()
-print(f"Preparing {num_workers} persistent worker(s) in {workers_root}...")
-worker_dirs = [os.path.join(workers_root, f"w{i}") for i in range(num_workers)]
-for wdir in worker_dirs:
-    sync_tree(app_dir, wdir)
+
+# 1. Build transformed file map for mutated files in memory first (fail fast on missing target).
+mutants_by_file = defaultdict(list)
+for m in MUTANTS:
+    mutants_by_file[m[2]].append(m)
+
+transformed_files = {}
+for rel_path, file_mutants in mutants_by_file.items():
+    content = open(os.path.join(app_dir, rel_path), "r", encoding="utf-8").read()
+    for mid, name, _, target, replacement, _ in file_mutants:
+        if target not in content:
+            print(f"[{mid:02d}/{len(MUTANTS)}] [ERROR] Target not found in {rel_path}: {name}")
+            sys.exit(2)
+        content = content.replace(target, replacement, 1)
+    transformed_files[rel_path] = content.encode("utf-8")
+
+# 2. Sync Package.swift, Sources/, Tests/ into schemata_dir (preserving mtimes of unchanged files).
+os.makedirs(schemata_dir, exist_ok=True)
+write_if_changed(
+    os.path.join(schemata_dir, "Package.swift"),
+    open(os.path.join(app_dir, "Package.swift"), "rb").read(),
+)
+
+runtime_rel = os.path.join("Sources", "PicoSpot", "__MutantRuntime.swift")
+expected_files = {"Package.swift", runtime_rel}
+write_if_changed(os.path.join(schemata_dir, runtime_rel), RUNTIME_SWIFT.encode("utf-8"))
+
+for subdir in ("Sources", "Tests"):
+    src_sub = os.path.join(app_dir, subdir)
+    for dirpath, _, filenames in os.walk(src_sub):
+        for fn in filenames:
+            if fn == ".DS_Store":
+                continue
+            src_full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(src_full, app_dir)
+            expected_files.add(rel)
+            data = transformed_files.get(rel)
+            if data is None:
+                data = open(src_full, "rb").read()
+            write_if_changed(os.path.join(schemata_dir, rel), data)
+
+for subdir in ("Sources", "Tests"):
+    dst_sub = os.path.join(schemata_dir, subdir)
+    if not os.path.isdir(dst_sub):
+        continue
+    for dirpath, _, filenames in os.walk(dst_sub):
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, schemata_dir)
+            if rel not in expected_files:
+                os.remove(full)
+
+# 3. Single compile of the schemata test bundle.
+t_build0 = time.monotonic()
+print(f"Building schemata test bundle in {schemata_dir}...")
+build_res = subprocess.run(
+    ["swift", "build", "--build-tests", *swift_flags],
+    cwd=schemata_dir,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+if build_res.returncode != 0:
+    print(f"[ERROR] Schemata build failed:\n{build_res.stderr}", file=sys.stderr)
+    sys.exit(1)
+t_build = time.monotonic() - t_build0
+
+# 4. Locate swiftpm-testing-helper + compiled test binary to bypass SwiftPM
+#    manifest evaluation and .build/.lock serialization (automatic fallback to
+#    `swift test --skip-build` if unavailable).
+def find_direct_runner():
+    try:
+        swift_bin = subprocess.check_output(["xcrun", "-f", "swift"], text=True).strip()
+        helper = os.path.normpath(os.path.join(os.path.dirname(swift_bin), "..", "libexec", "swift", "pm", "swiftpm-testing-helper"))
+        if not os.access(helper, os.X_OK):
+            return None
+        build_root = os.path.join(schemata_dir, ".build")
+        for dirpath, dirnames, _ in os.walk(build_root):
+            if "PicoSpotPackageTests.xctest" in dirnames:
+                bin_path = os.path.join(dirpath, "PicoSpotPackageTests.xctest", "Contents", "MacOS", "PicoSpotPackageTests")
+                if os.path.isfile(bin_path):
+                    return (helper, bin_path)
+    except Exception:
+        pass
+    return None
 
 
-def warm_build(wdir: str) -> int:
-    res = subprocess.run(
-        ["swift", "build", "--build-tests", *swift_flags],
-        cwd=wdir,
+direct_runner = find_direct_runner()
+
+
+def make_test_cmd(test_filter=None):
+    if direct_runner is not None:
+        helper, bin_path = direct_runner
+        cmd = [helper, "--test-bundle-path", bin_path, "--testing-library", "swift-testing", "--quiet"]
+        if test_filter:
+            cmd.extend(["--filter", test_filter])
+        return cmd
+    cmd = ["swift", "test", "--skip-build", *swift_flags, "--quiet"]
+    if test_filter:
+        cmd.extend(["--filter", test_filter])
+    return cmd
+
+
+# 5. Verify baseline passes with PICOSPOT_MUTANT unset on the schemata binary.
+base_env = os.environ.copy()
+base_env.pop("PICOSPOT_MUTANT", None)
+if not skip_baseline:
+    t_base0 = time.monotonic()
+    base_res = subprocess.run(
+        make_test_cmd(),
+        cwd=schemata_dir,
+        env=base_env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
     )
-    if res.returncode != 0:
-        print(f"[ERROR] Worker warm build failed in {wdir}:\n{res.stderr}", file=sys.stderr)
-    return res.returncode
-
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
-    rc_list = list(pool.map(warm_build, worker_dirs))
-    if any(rc != 0 for rc in rc_list):
+    if base_res.returncode != 0:
+        print(f"[ERROR] Schemata baseline failed (PICOSPOT_MUTANT unset):\n{base_res.stderr}", file=sys.stderr)
         sys.exit(1)
+    t_base = time.monotonic() - t_base0
+else:
+    t_base = 0.0
 
-# Group mutants by file so a worker recompiles only 1 file between consecutive mutants
-# instead of recompiling both the restored previous file and the newly mutated file.
-by_file = defaultdict(list)
-for idx, m in enumerate(MUTANTS, 1):
-    by_file[m[1]].append((idx, m))
-
-# Balance file chunks across workers (largest files first, splitting large files across workers).
-worker_buckets = [[] for _ in range(num_workers)]
-ordered_items = []
-for rel_path, items in sorted(by_file.items(), key=lambda kv: -len(kv[1])):
-    ordered_items.extend(items)
-
-# Contiguous slicing keeps mutants for the same file together on the same worker.
-chunk_size = (len(ordered_items) + num_workers - 1) // num_workers
-for i in range(num_workers):
-    worker_buckets[i] = ordered_items[i * chunk_size : (i + 1) * chunk_size]
+# 6. Execute all 27 mutants in parallel with --skip-build / direct test runner.
+cpu_count = os.cpu_count() or 2
+num_workers = int(os.environ.get("MUTATE_WORKERS", str(max(1, min(cpu_count, 8)))))
 
 
-def run_worker(worker_idx: int, items: list) -> list:
-    wdir = worker_dirs[worker_idx]
-    results = []
-    dirty_rel_path = None
+def run_mutant(mutant):
+    mid, name, _rel, _target, _repl, test_filter = mutant
+    env = base_env.copy()
+    env["PICOSPOT_MUTANT"] = str(mid)
+    timeout_s = 3 if "Retry-After" in name else 15
     try:
-        for idx, (name, rel_path, target, replacement, test_filter) in items:
-            if dirty_rel_path is not None and dirty_rel_path != rel_path:
-                prev_full = os.path.join(wdir, dirty_rel_path)
-                with open(prev_full, "w", encoding="utf-8") as f:
-                    f.write(originals[dirty_rel_path])
-                dirty_rel_path = None
-
-            full_path = os.path.join(wdir, rel_path)
-            mutated = originals[rel_path].replace(target, replacement, 1)
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(mutated)
-            dirty_rel_path = rel_path
-
-            killed_flag = False
-            timed_out = False
-            cmd_filtered = ["swift", "test", *swift_flags, "--quiet", "--filter", test_filter]
-            try:
-                res = subprocess.run(
-                    cmd_filtered,
-                    cwd=wdir,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10 if "Retry-After" in name else 20,
-                )
-                if res.returncode != 0:
-                    killed_flag = True
-                else:
-                    # Safety net: verify against full suite before declaring SURVIVED.
-                    res_full = subprocess.run(
-                        ["swift", "test", *swift_flags, "--quiet"],
-                        cwd=wdir,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=30,
-                    )
-                    if res_full.returncode != 0:
-                        killed_flag = True
-            except subprocess.TimeoutExpired:
-                killed_flag = True
-                timed_out = True
-
-            results.append((idx, name, killed_flag, timed_out))
-    finally:
-        if dirty_rel_path is not None:
-            prev_full = os.path.join(wdir, dirty_rel_path)
-            with open(prev_full, "w", encoding="utf-8") as f:
-                f.write(originals[dirty_rel_path])
-    return results
+        res = subprocess.run(
+            make_test_cmd(test_filter),
+            cwd=schemata_dir,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s,
+        )
+        if res.returncode != 0:
+            return (mid, name, True, False)
+        # Safety net: verify against full unfiltered suite before declaring SURVIVED.
+        res_full = subprocess.run(
+            make_test_cmd(),
+            cwd=schemata_dir,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=25,
+        )
+        return (mid, name, res_full.returncode != 0, False)
+    except subprocess.TimeoutExpired:
+        return (mid, name, True, True)
 
 
-all_results = []
+t_run0 = time.monotonic()
 with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
-    futures = [pool.submit(run_worker, i, bucket) for i, bucket in enumerate(worker_buckets) if bucket]
-    for fut in concurrent.futures.as_completed(futures):
-        all_results.extend(fut.result())
+    results = list(pool.map(run_mutant, MUTANTS))
+t_run = time.monotonic() - t_run0
 
-all_results.sort(key=lambda r: r[0])
-
+results.sort(key=lambda r: r[0])
 killed = 0
 survived = []
-for idx, name, was_killed, timed_out in all_results:
+for mid, name, was_killed, timed_out in results:
     if was_killed:
         killed += 1
         suffix = " (timeout)" if timed_out else ""
-        print(f"[{idx:02d}/{len(MUTANTS)}] KILLED   - {name}{suffix}")
+        print(f"[{mid:02d}/{len(MUTANTS)}] KILLED   - {name}{suffix}")
     else:
         survived.append(name)
-        print(f"[{idx:02d}/{len(MUTANTS)}] SURVIVED - {name}")
+        print(f"[{mid:02d}/{len(MUTANTS)}] SURVIVED - {name}")
 
-elapsed = time.monotonic() - t_start
+total_elapsed = time.monotonic() - t_start
 score = (killed / len(MUTANTS)) * 100.0
-print(f"\nMutation Score: {killed}/{len(MUTANTS)} ({score:.1f}%) in {elapsed:.1f}s ({num_workers} workers)")
+print(
+    f"\nMutation Score: {killed}/{len(MUTANTS)} ({score:.1f}%) "
+    f"in {total_elapsed:.1f}s (build {t_build:.1f}s, baseline {t_base:.1f}s, mutants {t_run:.1f}s, {num_workers} workers)"
+)
 if survived:
     print("Surviving mutants:")
     for s in survived:
