@@ -25,7 +25,12 @@ import Testing
             onSettings: {},
             onRequestClose: {}
         )
-        let controller = PopoverViewController(api: api, artworkCache: ArtworkCache(), actions: actions)
+        let controller = PopoverViewController(
+            api: api,
+            artworkCache: ArtworkCache(),
+            actions: actions,
+            recentSearchesStore: RecentSearchesStore(fileURL: nil)
+        )
         controller.loadViewIfNeeded()
         return controller
     }

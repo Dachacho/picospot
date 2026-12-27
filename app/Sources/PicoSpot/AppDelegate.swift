@@ -1157,7 +1157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 "Removed from Liked Songs",
                 actionTitle: "Undo",
                 action: { [weak self] in
-                    self?.setSaved(trackID: result.trackID, saved: true)
+                    guard let self else { return }
+                    let uri = "spotify:track:\(result.trackID)"
+                    self.popoverVC.syncSavedTrackState(uri: uri, saved: true)
+                    self.setSaved(trackID: result.trackID, saved: true) { [weak self] succeeded in
+                        guard !succeeded else { return }
+                        self?.popoverVC.revertLikedState(uri: uri, intendedSaved: true)
+                    }
                 },
                 autoDismissSeconds: 6.0
             )
@@ -1221,7 +1227,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             "Removed from Liked Albums",
             actionTitle: "Undo",
             action: { [weak self] in
-                self?.setAlbumSaved(albumID: result.trackID, saved: true)
+                guard let self else { return }
+                let uri = "spotify:album:\(result.trackID)"
+                self.popoverVC.syncSavedAlbumState(uri: uri, saved: true)
+                self.setAlbumSaved(albumID: result.trackID, saved: true) { [weak self] succeeded in
+                    guard !succeeded else { return }
+                    self?.popoverVC.revertSavedAlbumState(uri: uri, intendedSaved: true)
+                }
             },
             autoDismissSeconds: 6.0
         )

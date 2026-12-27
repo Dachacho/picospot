@@ -1240,7 +1240,7 @@ final class PopoverViewController: NSViewController {
         likedLoading = false
         likedNextOffset = 0
         likedTracks = []
-        if isPopoverVisible, !isSearching, albumDetail == nil, artistDetail == nil, libraryDestination == .liked {
+        if isPopoverVisible, !isSearching, !isShowingRecentSearches, albumDetail == nil, artistDetail == nil, playlistDetail == nil, libraryDestination == .liked {
             refreshCurrentView()
         }
     }
@@ -1251,7 +1251,7 @@ final class PopoverViewController: NSViewController {
         likedAlbumsLoading = false
         likedAlbumsNextOffset = 0
         likedAlbums = []
-        if isPopoverVisible, !isSearching, albumDetail == nil, artistDetail == nil, playlistDetail == nil, libraryDestination == .albums {
+        if isPopoverVisible, !isSearching, !isShowingRecentSearches, albumDetail == nil, artistDetail == nil, playlistDetail == nil, libraryDestination == .albums {
             refreshCurrentView()
         }
     }
@@ -1274,6 +1274,8 @@ final class PopoverViewController: NSViewController {
         likedAlbumsLoading = false
         knownSavedAlbumURIs.removeAll()
         knownUnsavedAlbumURIs.removeAll()
+        recentSearchesStore.removeAll()
+        updateSearchControlsVisibility()
     }
 
     // MARK: Engine state updates
@@ -1396,6 +1398,11 @@ final class PopoverViewController: NSViewController {
         }
     }
 
+    func syncSavedTrackState(uri: String, saved: Bool) {
+        recordLikedState(uri: uri, saved: saved)
+        reloadVisibleRowsPreservingSelection()
+    }
+
     func revertLikedState(uri: String, intendedSaved: Bool) {
         recordLikedState(uri: uri, saved: !intendedSaved)
         reloadVisibleRowsPreservingSelection()
@@ -1418,6 +1425,11 @@ final class PopoverViewController: NSViewController {
             knownUnsavedAlbumURIs.insert(uri)
             knownSavedAlbumURIs.remove(uri)
         }
+    }
+
+    func syncSavedAlbumState(uri: String, saved: Bool) {
+        recordSavedAlbumState(uri: uri, saved: saved)
+        reloadVisibleRowsPreservingSelection()
     }
 
     func revertSavedAlbumState(uri: String, intendedSaved: Bool) {
@@ -1601,6 +1613,7 @@ final class PopoverViewController: NSViewController {
     }
 
     private func loadHome() {
+        let epoch = dataEpoch
         homeTask = Task { [weak self] in
             guard !Task.isCancelled, let self else { return }
             do {
@@ -1613,8 +1626,15 @@ final class PopoverViewController: NSViewController {
                 if hasPlaylistContext {
                     if self.playlistsLoaded {
                         availablePlaylists = self.playlists
+                    } else if let page = try? await self.api.playlists(offset: 0) {
+                        availablePlaylists = page.itemList
+                        if !Task.isCancelled, self.dataEpoch == epoch, !self.playlistsLoaded, !self.playlistsLoading {
+                            self.playlists = page.itemList
+                            self.playlistsNextOffset = page.next == nil || page.rawItemCount == 0 ? nil : page.rawItemCount
+                            self.playlistsLoaded = true
+                        }
                     } else {
-                        availablePlaylists = (try? await self.api.playlists(offset: 0).itemList) ?? []
+                        availablePlaylists = []
                     }
                 } else {
                     availablePlaylists = []
@@ -1622,7 +1642,8 @@ final class PopoverViewController: NSViewController {
                 guard !Task.isCancelled else { return }
                 self.homeTask = nil
                 guard self.playlistDetail == nil, self.libraryDestination == .home,
-                      !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
+                      !self.isSearching, !self.isShowingRecentSearches,
+                      self.albumDetail == nil, self.artistDetail == nil else { return }
                 let feed = Self.buildHomeFeed(from: history.itemList, playlists: availablePlaylists)
                 self.homeRows = feed.rows
                 self.homeTracks = feed.tracks
@@ -1636,7 +1657,8 @@ final class PopoverViewController: NSViewController {
                 guard !Task.isCancelled else { return }
                 self.homeTask = nil
                 guard self.playlistDetail == nil, self.libraryDestination == .home,
-                      !self.isSearching, self.albumDetail == nil, self.artistDetail == nil else { return }
+                      !self.isSearching, !self.isShowingRecentSearches,
+                      self.albumDetail == nil, self.artistDetail == nil else { return }
                 self.updateStatusLabel()
                 let retry: () -> Void = { [weak self] in self?.switchLibrary(to: .home) }
                 if case SpotifyAPIError.httpError(403, _) = error {

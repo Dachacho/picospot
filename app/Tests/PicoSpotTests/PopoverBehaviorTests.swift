@@ -3707,4 +3707,73 @@ private final class PopoverTestCounter: @unchecked Sendable {
         _ = vc.debugHandleKeyDown(esc)
         #expect(!vc.debugIsShowingRecentSearches)
     }
+
+    @Test func homeReusesFetchedPlaylistsAndSignOutClearsRecentSearchesAndSyncSavedUpdatesState() async throws {
+        let playlistCalls = PopoverTestCounter()
+        let historyJSON = """
+        {
+          "items": [
+            {
+              "track":{"id":"t1","uri":"spotify:track:t1","name":"Track One","duration_ms":1000,"album":{"id":"alb1","uri":"spotify:album:alb1","name":"Album One"}},
+              "context":{"type":"playlist","uri":"spotify:playlist:p1"}
+            }
+          ]
+        }
+        """
+        let playlistsJSON = """
+        {"items":[{"id":"p1","uri":"spotify:playlist:p1","name":"Roadtrip","tracks":{"total":12}}],"next":null}
+        """
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/me/player/recently-played":
+                return (response, Data(historyJSON.utf8))
+            case "/v1/me/playlists":
+                playlistCalls.increment()
+                return (response, Data(playlistsJSON.utf8))
+            case "/v1/search":
+                return (response, Data(#"{"albums":{"items":[{"id":"alb1","uri":"spotify:album:alb1","name":"Album One"}]}}"#.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+
+        let (vc, session) = makeController()
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.handlePopoverWillShow()
+        try await waitUntil { vc.debugRowCount == 5 }
+        #expect(playlistCalls.count == 1)
+
+        // Switching to Playlists reuses the page already fetched by Home (0 extra network calls).
+        vc.switchLibrary(to: .playlists)
+        #expect(vc.debugRowCount == 1)
+        #expect(vc.debugRowTitleText(at: 0) == "Roadtrip")
+        #expect(playlistCalls.count == 1)
+
+        // Sync saved state updates known saved/unsaved sets (used by Undo toast).
+        vc.syncSavedAlbumState(uri: "spotify:album:alb1", saved: false)
+        #expect(vc.isKnownSavedAlbum(uri: "spotify:album:alb1") == false)
+        vc.syncSavedAlbumState(uri: "spotify:album:alb1", saved: true)
+        #expect(vc.isKnownSavedAlbum(uri: "spotify:album:alb1") == true)
+        vc.syncSavedTrackState(uri: "spotify:track:t1", saved: false)
+        #expect(vc.isKnownSavedTrack(uri: "spotify:track:t1") == false)
+        vc.syncSavedTrackState(uri: "spotify:track:t1", saved: true)
+        #expect(vc.isKnownSavedTrack(uri: "spotify:track:t1") == true)
+
+        // Recording a recent search and then signing out (clearLibraryCache) wipes recent searches.
+        vc.debugSetSearchText("album")
+        try await waitUntil { vc.debugIsSearching && vc.debugRowCount == 2 }
+        let enter = try makeKeyEvent(keyCode: 36)
+        _ = vc.debugHandleKeyDown(enter)
+        #expect(vc.debugRecentSearchCount == 1)
+
+        vc.clearLibraryCache()
+        #expect(vc.debugRecentSearchCount == 0)
+    }
 }
