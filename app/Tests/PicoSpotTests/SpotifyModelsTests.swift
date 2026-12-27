@@ -55,7 +55,7 @@ import Testing
         """.utf8)
         typealias History = CursorPaging<SpotifyPlayHistoryItem>
         let page = try JSONDecoder().decode(History.self, from: data)
-        #expect(page.itemList.map(\.track.name) == ["Title", "Title"])
+        #expect(page.itemList.map(\.track?.name) == ["Title", "Title"])
         #expect(page.itemList.first?.playedAt == "2026-01-01T00:00:00Z")
         #expect(page.itemList.first?.context == SpotifyContext(type: "album", uri: "spotify:album:a"))
         #expect(page.itemList.last?.context == nil)
@@ -66,6 +66,70 @@ import Testing
         let empty = try JSONDecoder().decode(History.self, from: Data(#"{"items":null}"#.utf8))
         #expect(empty.items == nil)
         #expect(empty.itemList.isEmpty)
+    }
+
+    @Test func historyToleratesNullTrackWithoutFailingPage() throws {
+        let data = Data("""
+        {"items":[
+          {"track":null,"played_at":"2026-01-01T00:00:00Z"},
+          {"track":{"uri":"spotify:track:t","name":"Title"}}
+        ]}
+        """.utf8)
+        let page = try JSONDecoder().decode(CursorPaging<SpotifyPlayHistoryItem>.self, from: data)
+        #expect(page.itemList.count == 2)
+        #expect(page.itemList.first?.track == nil)
+        #expect(page.itemList.first?.playedAt == "2026-01-01T00:00:00Z")
+        #expect(page.itemList.last?.track?.name == "Title")
+    }
+
+    @Test func nullImageElementsAreToleratedInArtistAlbumAndPlaylist() throws {
+        let decoder = JSONDecoder()
+        let artist = try decoder.decode(SpotifyArtist.self, from: Data("""
+        {"id":"ar","name":"Artist","images":[null,{"url":"https://img/artist","width":64},null]}
+        """.utf8))
+        #expect(artist.images?.count == 1)
+        #expect(artist.displayImageURL?.absoluteString == "https://img/artist")
+
+        let album = try decoder.decode(SpotifyAlbum.self, from: Data("""
+        {"id":"al","name":"Album","images":[null,{"url":"https://img/album","width":300}]}
+        """.utf8))
+        #expect(album.images?.count == 1)
+        #expect(album.displayImageURL?.absoluteString == "https://img/album")
+
+        let playlist = try decoder.decode(SpotifyPlaylist.self, from: Data("""
+        {"id":"pl","name":"Mix","images":[null,{"url":"https://img/playlist","width":300},null]}
+        """.utf8))
+        #expect(playlist.images?.count == 1)
+        #expect(playlist.displayImageURL?.absoluteString == "https://img/playlist")
+
+        let allNullArtist = try decoder.decode(SpotifyArtist.self, from: Data(
+            #"{"id":"ar","name":"Artist","images":[null]}"#.utf8
+        ))
+        #expect(allNullArtist.images == [])
+        #expect(allNullArtist.displayImageURL == nil)
+    }
+
+    @Test func playlistTracksTotalFallsBackToLegacyField() throws {
+        let decoder = JSONDecoder()
+        let itemsNull = try decoder.decode(SpotifyPlaylist.self, from: Data("""
+        {"id":"p1","name":"Items Null","items":null,"tracks":{"total":17}}
+        """.utf8))
+        #expect(itemsNull.tracks?.total == 17)
+
+        let itemsMissing = try decoder.decode(SpotifyPlaylist.self, from: Data("""
+        {"id":"p2","name":"Items Missing","tracks":{"total":23}}
+        """.utf8))
+        #expect(itemsMissing.tracks?.total == 23)
+
+        let itemsTotalNull = try decoder.decode(SpotifyPlaylist.self, from: Data("""
+        {"id":"p3","name":"Items Total Null","items":{"total":null},"tracks":{"total":31}}
+        """.utf8))
+        #expect(itemsTotalNull.tracks?.total == 31)
+
+        let itemsWins = try decoder.decode(SpotifyPlaylist.self, from: Data("""
+        {"id":"p4","name":"Items Wins","items":{"total":42},"tracks":{"total":7}}
+        """.utf8))
+        #expect(itemsWins.tracks?.total == 42)
     }
 
     @Test func simplifiedTrackCanInheritAlbumArtwork() throws {
@@ -347,6 +411,7 @@ import Testing
         )
         #expect(playlists.itemList.count == 1)
         #expect(playlists.itemList.first?.id == "p1")
+        #expect(playlists.rawItemCount == 3)
 
         let itemsJSON = """
         {
@@ -368,6 +433,37 @@ import Testing
             from: Data(itemsJSON.utf8)
         )
         #expect(trackPage.itemList.first?.track?.name == "Via Items Endpoint")
+        #expect(trackPage.rawItemCount == 1)
+    }
+
+    @Test func pagingRawItemCountAndMemberwiseInitializer() throws {
+        let decoded = try SpotifyWebAPIClient.decode(
+            Paging<SpotifyPlaylist>.self,
+            from: Data(#"{"items":[null,{"id":"p1","name":"A"},null,{"id":"p2","name":"B"}]}"#.utf8)
+        )
+        #expect(decoded.itemList.count == 2)
+        #expect(decoded.rawItemCount == 4)
+
+        let missing = try SpotifyWebAPIClient.decode(
+            Paging<SpotifyPlaylist>.self,
+            from: Data("{}".utf8)
+        )
+        #expect(missing.rawItemCount == 0)
+
+        let explicit = Paging<SpotifyPlaylist>(
+            items: [SpotifyPlaylist(id: "p", name: "P", uri: nil, images: nil, tracks: nil)],
+            next: nil,
+            total: 1
+        )
+        #expect(explicit.rawItemCount == 1)
+
+        let overridden = Paging<SpotifyPlaylist>(
+            items: [SpotifyPlaylist(id: "p", name: "P", uri: nil, images: nil, tracks: nil)],
+            next: nil,
+            total: 4,
+            rawItemCount: 4
+        )
+        #expect(overridden.rawItemCount == 4)
     }
 
     @Test func playlistTracksMinimalFieldsPayloadWithNullTrack() throws {
@@ -493,6 +589,16 @@ import Testing
         #expect(components.path == "/v1/search")
         #expect(items["q"] == "daft punk")
         #expect(items["type"] == "track,album,artist,playlist")
+        #expect(items["limit"] == "10")
+    }
+
+    @Test func searchURLBuilderEncodesLiteralPlusInQuery() throws {
+        let url = try #require(SpotifyWebAPIClient.searchURL(query: "C++ AC+DC"))
+        #expect(url.absoluteString.contains("q=C%2B%2B%20AC%2BDC"))
+
+        let components = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let items = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(items["q"] == "C++ AC+DC")
         #expect(items["limit"] == "10")
     }
 

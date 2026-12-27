@@ -132,6 +132,12 @@ private func makeMockSession() -> URLSession {
 }
 
 @Suite(.serialized) struct SpotifyWebAPIClientRetryTests {
+    @Test func defaultSessionConfigurationDisablesResponseCaching() {
+        let config = SpotifyWebAPIClient.defaultSessionConfiguration()
+        #expect(config.urlCache == nil)
+        #expect(config.requestCachePolicy == .reloadIgnoringLocalCacheData)
+    }
+
     @Test func albumQueueAndRecentURLs() {
         typealias API = SpotifyWebAPIClient
         #expect(API.albumTracksURL(albumID: "a", offset: 75)?.absoluteString ==

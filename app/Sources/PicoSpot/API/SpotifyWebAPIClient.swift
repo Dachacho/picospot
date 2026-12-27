@@ -79,11 +79,17 @@ final class SpotifyWebAPIClient: Sendable {
         if let session {
             self.session = session
         } else {
-            let config = URLSessionConfiguration.default
-            config.urlCache = URLCache(memoryCapacity: 512 * 1024, diskCapacity: 0)
-            config.requestCachePolicy = .useProtocolCachePolicy
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(configuration: Self.defaultSessionConfiguration())
         }
+    }
+
+    /// Authenticated GET responses must never be served from a shared/stale cache
+    /// (including responses cached under another account).
+    static func defaultSessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return config
     }
 
     // MARK: Endpoint URL builders (also unit-tested)
@@ -96,6 +102,11 @@ final class SpotifyWebAPIClient: Sendable {
             // 2026 Personal Tier returns at most 10 items per type. Always request 10.
             URLQueryItem(name: "limit", value: "10"),
         ]
+        // URLComponents leaves literal `+` unencoded in query strings, but servers
+        // decode raw `+` as a space. Encode it explicitly as `%2B` (e.g. `C++`).
+        if let encodedQuery = components?.percentEncodedQuery {
+            components?.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
         return components?.url
     }
 

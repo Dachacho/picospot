@@ -27,6 +27,28 @@ struct SpotifyArtist: Codable, Sendable, Equatable {
     let name: String
     let images: [SpotifyImage]?
 
+    init(id: String?, uri: String?, name: String, images: [SpotifyImage]?) {
+        self.id = id
+        self.uri = uri
+        self.name = name
+        self.images = images
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case uri
+        case name
+        case images
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id)
+        self.uri = try container.decodeIfPresent(String.self, forKey: .uri)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.images = try container.decodeIfPresent([SpotifyImage?].self, forKey: .images)?.compactMap { $0 }
+    }
+
     var spotifyURI: String? {
         if let uri { return uri }
         if let id { return "spotify:artist:\(id)" }
@@ -92,6 +114,17 @@ struct SpotifyAlbum: Codable, Sendable, Equatable {
         self.images = images
         self.releaseDate = releaseDate
         self.albumType = albumType
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id)
+        self.uri = try container.decodeIfPresent(String.self, forKey: .uri)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.artists = try container.decodeIfPresent([SpotifyArtist].self, forKey: .artists)
+        self.images = try container.decodeIfPresent([SpotifyImage?].self, forKey: .images)?.compactMap { $0 }
+        self.releaseDate = try container.decodeIfPresent(String.self, forKey: .releaseDate)
+        self.albumType = try container.decodeIfPresent(String.self, forKey: .albumType)
     }
 
     var releaseYearAndType: String {
@@ -199,7 +232,7 @@ struct SpotifyContext: Codable, Sendable, Equatable {
 }
 
 struct SpotifyPlayHistoryItem: Codable, Sendable, Equatable {
-    let track: SpotifyTrack
+    let track: SpotifyTrack?
     let playedAt: String?
     let context: SpotifyContext?
 
@@ -345,12 +378,15 @@ struct SpotifyPlaylist: Codable, Sendable, Equatable {
         }
         self.id = playlistID
         self.name = try container.decode(String.self, forKey: .name)
-        self.images = try container.decodeIfPresent([SpotifyImage].self, forKey: .images)
+        self.images = try container.decodeIfPresent([SpotifyImage?].self, forKey: .images)?.compactMap { $0 }
         // 2026 Spotify Web API renamed `tracks` -> `items` on playlist objects.
-        if let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items) {
+        // Fall back to legacy `tracks` when `items` is absent/null or lacks `total`.
+        let items = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .items)
+        let legacyTracks = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .tracks)
+        if let items, items.total != nil {
             self.tracks = items
         } else {
-            self.tracks = try container.decodeIfPresent(SpotifyPlaylistTracksRef.self, forKey: .tracks)
+            self.tracks = legacyTracks ?? items
         }
     }
 
@@ -380,6 +416,8 @@ struct Paging<T: Codable & Sendable>: Codable, Sendable {
     let items: [T]?
     let next: String?
     let total: Int?
+    /// Number of entries in the raw `items` array before null entries were compacted.
+    let rawItemCount: Int
 
     var itemList: [T] { items ?? [] }
 
@@ -389,6 +427,13 @@ struct Paging<T: Codable & Sendable>: Codable, Sendable {
         case total
     }
 
+    init(items: [T]?, next: String?, total: Int?, rawItemCount: Int? = nil) {
+        self.items = items
+        self.next = next
+        self.total = total
+        self.rawItemCount = rawItemCount ?? items?.count ?? 0
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         // Spotify occasionally returns `null` entries inside `items` (e.g.
@@ -396,8 +441,10 @@ struct Paging<T: Codable & Sendable>: Codable, Sendable {
         // one null entry never breaks the whole page.
         if let rawItems = try container.decodeIfPresent([T?].self, forKey: .items) {
             self.items = rawItems.compactMap { $0 }
+            self.rawItemCount = rawItems.count
         } else {
             self.items = nil
+            self.rawItemCount = 0
         }
         self.next = try container.decodeIfPresent(String.self, forKey: .next)
         self.total = try container.decodeIfPresent(Int.self, forKey: .total)
