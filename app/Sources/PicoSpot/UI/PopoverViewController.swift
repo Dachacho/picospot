@@ -2621,6 +2621,7 @@ final class PopoverViewController: NSViewController {
         let album = detail.album
         let id = detail.id
         albumTask = Task { [weak self, api] in
+            guard !Task.isCancelled else { return }
             do {
                 let page = try await api.albumTracks(albumID: id, offset: offset)
                 guard !Task.isCancelled, let self else { return }

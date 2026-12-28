@@ -262,31 +262,172 @@ final class ShufflePersistenceCoordinator {
     }
 }
 
-/// Pure coordinator for starting track playback via the Spotify Web API with
-/// native Liked Songs collection context resolution (`spotify:user:<id>:collection`)
-/// and graceful fallback to `offset.position` and `uris`.
+/// Coordinates activating Soloist on Spotify Connect and awaiting the push
+/// `device_changed(isActive: true)` event (zero polling, bounded timeout,
+/// cancellation-safe).
+@MainActor
+final class SoloistActivationCoordinator {
+    private(set) var isActive = false
+    private let timeout: Duration
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var timeoutTasks: [UUID: Task<Void, Never>] = [:]
+
+    init(timeout: Duration = .milliseconds(1500)) {
+        self.timeout = timeout
+    }
+
+    func updateActive(_ active: Bool) {
+        isActive = active
+        guard active else { return }
+        resolveAll(with: true)
+    }
+
+    func reset() {
+        isActive = false
+        resolveAll(with: false)
+    }
+
+    func activateAndWait(sendActivate: () -> Bool) async -> Bool {
+        guard sendActivate() else { return false }
+        if isActive { return true }
+        let id = UUID()
+        let timeout = self.timeout
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if self.isActive {
+                    continuation.resume(returning: true)
+                    return
+                }
+                self.waiters[id] = continuation
+                self.timeoutTasks[id] = Task { @MainActor [weak self] in
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    // `activate` was sent and we are still connected; allow the
+                    // post-activate Web API retry even if Soloist did not emit
+                    // a fresh `device_changed` frame within the timeout.
+                    self?.resolveWaiter(id: id, result: true)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resolveWaiter(id: id, result: false)
+            }
+        }
+    }
+
+    private func resolveWaiter(id: UUID, result: Bool) {
+        timeoutTasks.removeValue(forKey: id)?.cancel()
+        guard let continuation = waiters.removeValue(forKey: id) else { return }
+        continuation.resume(returning: result)
+    }
+
+    private func resolveAll(with result: Bool) {
+        let pendingTasks = timeoutTasks
+        timeoutTasks.removeAll()
+        for task in pendingTasks.values {
+            task.cancel()
+        }
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending.values {
+            continuation.resume(returning: result)
+        }
+    }
+}
+
+/// Pure coordinator for starting track/context playback via the Spotify Web API
+/// with native Liked Songs collection context resolution (`spotify:user:<id>:collection`),
+/// automatic Soloist device activation + retry on recoverable Connect device errors
+/// (e.g. HTTP 404 right after launch/wake before Soloist is active), and graceful
+/// fallback to `offset.position` and `uris`.
 @MainActor
 enum PlaybackStarter {
+    static func isRecoverableDeviceError(_ error: Error) -> Bool {
+        guard case SpotifyAPIError.httpError(let status, _) = error else {
+            return false
+        }
+        return status == 404 || status == 502 || status == 503 || status == 504
+    }
+
+    private static func performWithDeviceActivationRetry(
+        hasAttemptedActivation: inout Bool,
+        postActivateRetryDelay: Duration,
+        activateDevice: (() async -> Bool)?,
+        operation: () async throws -> Void
+    ) async throws {
+        do {
+            try await operation()
+        } catch {
+            guard !hasAttemptedActivation,
+                  isRecoverableDeviceError(error),
+                  let activateDevice else {
+                throw error
+            }
+            hasAttemptedActivation = true
+            guard await activateDevice() else {
+                throw error
+            }
+            do {
+                try await operation()
+            } catch let retryError {
+                guard isRecoverableDeviceError(retryError) else {
+                    throw retryError
+                }
+                if postActivateRetryDelay > .zero {
+                    try await Task.sleep(for: postActivateRetryDelay)
+                }
+                try await operation()
+            }
+        }
+    }
+
     static func playTrackViaWebAPI(
         trackURI: String,
         contextURI: String?,
         fallbackURIs: [String]?,
         offsetPosition: Int?,
+        postActivateRetryDelay: Duration = .milliseconds(350),
+        activateDevice: (() async -> Bool)? = nil,
         resolveCollectionURI: () async -> String?,
         playContextWithURI: (_ contextURI: String, _ offsetURI: String) async throws -> Void,
         playContextWithPosition: (_ contextURI: String, _ offsetPosition: Int) async throws -> Void,
         playURIs: (_ uris: [String]) async throws -> Void
     ) async throws -> Bool {
+        var hasAttemptedActivation = false
+
         if contextURI == SpotifyWebAPIClient.likedSongsContextSentinel {
             if let collectionURI = await resolveCollectionURI(), !collectionURI.isEmpty {
                 do {
-                    try await playContextWithURI(collectionURI, trackURI)
+                    try await performWithDeviceActivationRetry(
+                        hasAttemptedActivation: &hasAttemptedActivation,
+                        postActivateRetryDelay: postActivateRetryDelay,
+                        activateDevice: activateDevice
+                    ) {
+                        try await playContextWithURI(collectionURI, trackURI)
+                    }
                     return true
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     if let offsetPosition {
                         do {
-                            try await playContextWithPosition(collectionURI, offsetPosition)
+                            try await performWithDeviceActivationRetry(
+                                hasAttemptedActivation: &hasAttemptedActivation,
+                                postActivateRetryDelay: postActivateRetryDelay,
+                                activateDevice: activateDevice
+                            ) {
+                                try await playContextWithPosition(collectionURI, offsetPosition)
+                            }
                             return true
+                        } catch is CancellationError {
+                            throw CancellationError()
                         } catch {
                             fputs("[PicoSpot] Liked Songs collection play failed (\(error.localizedDescription)); falling back to URIs\n", stderr)
                         }
@@ -296,21 +437,55 @@ enum PlaybackStarter {
                 }
             }
             if let fallbackURIs, fallbackURIs.count > 1 {
-                try await playURIs(fallbackURIs)
+                try await performWithDeviceActivationRetry(
+                    hasAttemptedActivation: &hasAttemptedActivation,
+                    postActivateRetryDelay: postActivateRetryDelay,
+                    activateDevice: activateDevice
+                ) {
+                    try await playURIs(fallbackURIs)
+                }
                 return true
             }
             return false
         }
 
         if let contextURI {
-            try await playContextWithURI(contextURI, trackURI)
+            try await performWithDeviceActivationRetry(
+                hasAttemptedActivation: &hasAttemptedActivation,
+                postActivateRetryDelay: postActivateRetryDelay,
+                activateDevice: activateDevice
+            ) {
+                try await playContextWithURI(contextURI, trackURI)
+            }
             return true
         }
         if let fallbackURIs, fallbackURIs.count > 1 {
-            try await playURIs(fallbackURIs)
+            try await performWithDeviceActivationRetry(
+                hasAttemptedActivation: &hasAttemptedActivation,
+                postActivateRetryDelay: postActivateRetryDelay,
+                activateDevice: activateDevice
+            ) {
+                try await playURIs(fallbackURIs)
+            }
             return true
         }
         return false
+    }
+
+    static func playContextViaWebAPI(
+        contextURI: String,
+        postActivateRetryDelay: Duration = .milliseconds(350),
+        activateDevice: (() async -> Bool)? = nil,
+        playContext: (_ contextURI: String) async throws -> Void
+    ) async throws {
+        var hasAttemptedActivation = false
+        try await performWithDeviceActivationRetry(
+            hasAttemptedActivation: &hasAttemptedActivation,
+            postActivateRetryDelay: postActivateRetryDelay,
+            activateDevice: activateDevice
+        ) {
+            try await playContext(contextURI)
+        }
     }
 }
 
@@ -323,6 +498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let likeCoalescer = LikeCoalescer()
     private let albumLikeCoalescer = LikeCoalescer()
     private let shuffleCoordinator = ShufflePersistenceCoordinator()
+    private let activationCoordinator = SoloistActivationCoordinator()
     private let popoverToggleGuard = PopoverToggleGuard()
 
     private var engine: EngineBridge?
@@ -357,6 +533,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var signInGeneration = 0
     private var likedCheckTask: Task<Void, Never>?
     private var likedGeneration = 0
+    private var playTask: Task<Void, Never>?
+    private var playGeneration = 0
     private var sigtermSource: DispatchSourceSignal?
 
     override init() {
@@ -447,6 +625,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         likedCheckTask?.cancel()
         likedCheckTask = nil
         likedGeneration += 1
+        playTask?.cancel()
+        playTask = nil
+        playGeneration += 1
+        activationCoordinator.reset()
         likeCoalescer.cancelAll()
         albumLikeCoalescer.cancelAll()
         artworkTask?.cancel()
@@ -653,6 +835,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func disconnectEngine() {
+        playTask?.cancel()
+        playTask = nil
+        playGeneration += 1
+        activationCoordinator.reset()
         engine?.disconnect()
         deviceID = nil
         soloistLoggedIn = false
@@ -736,6 +922,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         likedCheckTask?.cancel()
         likedCheckTask = nil
         likedGeneration += 1
+        playTask?.cancel()
+        playTask = nil
+        playGeneration += 1
+        activationCoordinator.reset()
         likeCoalescer.cancelAll()
         albumLikeCoalescer.cancelAll()
         artworkTask?.cancel()
@@ -796,10 +986,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 statusBar.setEngineState(.connecting)
                 soloistLoggedIn = false
                 deviceID = nil
+                activationCoordinator.reset()
             case .disconnected:
                 statusBar.setEngineState(soloistFound ? .idle : .missing)
                 deviceID = nil
                 soloistLoggedIn = false
+                activationCoordinator.reset()
                 playbackState = .stopped
                 positionMs = 0
                 popoverVC.setPlaybackState(.stopped, positionMs: 0, durationMs: durationMs)
@@ -868,6 +1060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             mediaKeys.setRepeatMode(newRepeat)
 
         case .deviceChanged(let deviceName, let isActive):
+            activationCoordinator.updateActive(isActive)
             popoverVC.setActiveDeviceName(isActive ? "This Mac" : deviceName)
             if !isActive,
                let deviceName,
@@ -928,36 +1121,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func playTrack(_ track: SpotifyTrack, contextURI: String?, uris: [String]?,
                            offsetPosition: Int? = nil,
                            onFailure: @escaping () -> Void) {
+        playTask?.cancel()
+        playTask = nil
+        playGeneration += 1
+        let generation = playGeneration
         let uri = track.uri
         let shuffleToken = shuffleCoordinator.beginPlayback()
-        if let deviceID, !deviceID.isEmpty, soloistLoggedIn {
-            Task { [weak self] in
+        let targetDeviceID = (deviceID?.isEmpty == false ? deviceID : nil) ?? engine?.deviceID
+        if let activeDeviceID = targetDeviceID, !activeDeviceID.isEmpty, soloistLoggedIn {
+            playTask = Task { [weak self] in
                 guard let self else { return }
+                defer {
+                    if self.playGeneration == generation {
+                        self.playTask = nil
+                    }
+                }
                 do {
                     let playedViaAPI = try await PlaybackStarter.playTrackViaWebAPI(
                         trackURI: uri,
                         contextURI: contextURI,
                         fallbackURIs: uris,
                         offsetPosition: offsetPosition,
+                        activateDevice: { [weak self] in
+                            guard let self, !Task.isCancelled, self.playGeneration == generation else { return false }
+                            return await self.activationCoordinator.activateAndWait {
+                                self.engine?.activate() ?? false
+                            }
+                        },
                         resolveCollectionURI: { [weak self] in
                             await self?.resolveLikedSongsCollectionURI()
                         },
                         playContextWithURI: { context, offsetURI in
-                            try await self.api.play(deviceID: deviceID, contextURI: context, offsetURI: offsetURI)
+                            try await self.api.play(deviceID: activeDeviceID, contextURI: context, offsetURI: offsetURI)
                         },
                         playContextWithPosition: { context, position in
-                            try await self.api.play(deviceID: deviceID, contextURI: context, offsetPosition: position)
+                            try await self.api.play(deviceID: activeDeviceID, contextURI: context, offsetPosition: position)
                         },
                         playURIs: { uris in
-                            try await self.api.play(deviceID: deviceID, uris: uris)
+                            try await self.api.play(deviceID: activeDeviceID, uris: uris)
                         }
                     )
+                    guard !Task.isCancelled, self.playGeneration == generation else { return }
                     if playedViaAPI {
-                        await self.restoreShuffleAfterWebAPIPlay(token: shuffleToken, deviceID: deviceID)
+                        await self.restoreShuffleAfterWebAPIPlay(token: shuffleToken, deviceID: activeDeviceID)
                     } else {
                         self.playDirectly(uri: uri, shuffleToken: shuffleToken, onFailure: onFailure)
                     }
+                } catch is CancellationError {
+                    return
                 } catch {
+                    guard !Task.isCancelled, self.playGeneration == generation else { return }
                     fputs("[PicoSpot] Web API play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
                     self.playDirectly(uri: uri, shuffleToken: shuffleToken, onFailure: onFailure)
                 }
@@ -968,14 +1181,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func playContext(_ uri: String) {
+        playTask?.cancel()
+        playTask = nil
+        playGeneration += 1
+        let generation = playGeneration
         let shuffleToken = shuffleCoordinator.beginPlayback()
-        if let deviceID, !deviceID.isEmpty, soloistLoggedIn {
-            Task { [weak self] in
+        let targetDeviceID = (deviceID?.isEmpty == false ? deviceID : nil) ?? engine?.deviceID
+        if let activeDeviceID = targetDeviceID, !activeDeviceID.isEmpty, soloistLoggedIn {
+            playTask = Task { [weak self] in
                 guard let self else { return }
+                defer {
+                    if self.playGeneration == generation {
+                        self.playTask = nil
+                    }
+                }
                 do {
-                    try await self.api.play(deviceID: deviceID, contextURI: uri)
-                    await self.restoreShuffleAfterWebAPIPlay(token: shuffleToken, deviceID: deviceID)
+                    try await PlaybackStarter.playContextViaWebAPI(
+                        contextURI: uri,
+                        activateDevice: { [weak self] in
+                            guard let self, !Task.isCancelled, self.playGeneration == generation else { return false }
+                            return await self.activationCoordinator.activateAndWait {
+                                self.engine?.activate() ?? false
+                            }
+                        },
+                        playContext: { contextURI in
+                            try await self.api.play(deviceID: activeDeviceID, contextURI: contextURI)
+                        }
+                    )
+                    guard !Task.isCancelled, self.playGeneration == generation else { return }
+                    await self.restoreShuffleAfterWebAPIPlay(token: shuffleToken, deviceID: activeDeviceID)
+                } catch is CancellationError {
+                    return
                 } catch {
+                    guard !Task.isCancelled, self.playGeneration == generation else { return }
                     fputs("[PicoSpot] Web API context play failed (\(error.localizedDescription)); falling back to Soloist WS\n", stderr)
                     self.playDirectly(uri: uri, shuffleToken: shuffleToken)
                 }
