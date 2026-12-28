@@ -43,7 +43,7 @@ MUTANTS = [
     (
         1,
         "Soloist: drop options_changed handler",
-        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "Sources/PicoSpot/Engine/SoloistProtocol.swift",
         'case "options_changed":',
         'case "options_changed" where !__isMutant(1):',
         "EngineBridgeLifecycleTests",
@@ -51,7 +51,7 @@ MUTANTS = [
     (
         2,
         "Soloist: default missing playback_changed position to 0",
-        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "Sources/PicoSpot/Engine/SoloistProtocol.swift",
         'let posMs = uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"])',
         'let posMs: UInt32? = __isMutant(2) ? (uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0) : (uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]))',
         "EngineBridgeLifecycleTests",
@@ -59,7 +59,7 @@ MUTANTS = [
     (
         3,
         "Soloist: invert auth_state logged_in flag",
-        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "Sources/PicoSpot/Engine/SoloistProtocol.swift",
         "loggedIn = flag",
         "loggedIn = __isMutant(3) ? !flag : flag",
         "EngineBridgeLifecycleTests",
@@ -67,7 +67,7 @@ MUTANTS = [
     (
         4,
         "Soloist: break volume clamping upper bound",
-        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "Sources/PicoSpot/Engine/SoloistProtocol.swift",
         "let clamped = max(0, min(100, percent))",
         "let clamped = max(0, min(__isMutant(4) ? 90 : 100, percent))",
         "EngineBridgeLifecycleTests",
@@ -227,9 +227,9 @@ MUTANTS = [
     (
         24,
         "Popover: allow slow liked songs to overwrite opened playlist",
-        "Sources/PicoSpot/UI/PopoverViewController.swift",
-        "if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == .liked {",
-        "if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, (__isMutant(24) || self.playlistDetail == nil), self.libraryDestination == .liked {",
+        "Sources/PicoSpot/UI/PopoverViewController+LibraryData.swift",
+        "if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, self.playlistDetail == nil, self.libraryDestination == destination {",
+        "if !self.isSearching, self.albumDetail == nil, self.artistDetail == nil, (__isMutant(24) || self.playlistDetail == nil), self.libraryDestination == destination {",
         "PopoverBehaviorTests/slowLikedSongsDoesNotOverwritePlaylistOpenedFromSearch",
     ),
     (
@@ -243,7 +243,7 @@ MUTANTS = [
     (
         26,
         "Popover: skip liked-state rollback when non-current like fails",
-        "Sources/PicoSpot/UI/PopoverViewController.swift",
+        "Sources/PicoSpot/UI/PopoverViewController+Menus.swift",
         "controller?.revertLikedState(uri: track.uri, intendedSaved: true)",
         "if !__isMutant(26) { controller?.revertLikedState(uri: track.uri, intendedSaved: true) }",
         "PopoverBehaviorTests/failedLikeActionOnNonCurrentTrackRollsBackOptimisticState",
@@ -267,7 +267,7 @@ MUTANTS = [
     (
         29,
         "Soloist: default missing position_sync position_ms to 0",
-        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "Sources/PicoSpot/Engine/SoloistProtocol.swift",
         'guard let posMs = uint32Value(posDict["position_ms"]) ?? uint32Value(json["position_ms"]) else {\n                return []\n            }',
         'guard let posMs: UInt32 = __isMutant(29) ? (uint32Value(posDict["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0) : (uint32Value(posDict["position_ms"]) ?? uint32Value(json["position_ms"])) else {\n                return []\n            }',
         "EngineBridgeLifecycleTests",
@@ -307,7 +307,7 @@ MUTANTS = [
     (
         34,
         "PlaybackStarter: disable device activation retry on HTTP 404",
-        "Sources/PicoSpot/AppDelegate.swift",
+        "Sources/PicoSpot/Playback/PlaybackStarter.swift",
         "return status == 404 || status == 502 || status == 503 || status == 504",
         "return (!__isMutant(34) && status == 404) || status == 502 || status == 503 || status == 504",
         "AppShellTests/playbackStarterActivatesDeviceAndRetriesLikedSongsCollectionOn404",
