@@ -564,6 +564,136 @@ import Testing
         #expect(!timeoutOverwroteExit)
     }
 
+    @Test func deviceIDWrittenAfterAuthIsDiscoveredAndActivateSendsOnlyActivateCommand() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("picospot-auth-dev-\(UUID().uuidString)", isDirectory: true)
+        let dataDir = root.appendingPathComponent("data", isDirectory: true)
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        let binURL = root.appendingPathComponent("soloist")
+        let cmdLogURL = root.appendingPathComponent("commands.jsonl")
+        try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // Unlike the normal startup test, `.device_id` does NOT exist when WS opens;
+        // Soloist writes `.device_id` right before emitting `auth_state(logged_in=True)`.
+        let fakeSoloist = """
+        #!/usr/bin/env python3
+        import base64, hashlib, json, os, signal, socket, struct, sys
+
+        data_dir = sys.argv[sys.argv.index("-D") + 1]
+        with open(os.path.join(data_dir, "soloist.pid"), "w") as f:
+            f.write(str(os.getpid()))
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(4)
+        with open(os.path.join(data_dir, "ws.port"), "w") as f:
+            f.write(str(port))
+
+        running = True
+        def handle_term(signum, frame):
+            global running
+            running = False
+            try: srv.close()
+            except Exception: pass
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, handle_term)
+
+        def send_text(conn, obj):
+            data = json.dumps(obj).encode("utf-8")
+            l = len(data)
+            hdr = bytes([0x81, l]) if l < 126 else struct.pack("!BBH", 0x81, 126, l)
+            conn.sendall(hdr + data)
+
+        def recv_exact(conn, buf, n):
+            while len(buf) < n:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    raise EOFError()
+                buf += chunk
+            return buf[:n], buf[n:]
+
+        conn, _ = srv.accept()
+        req = b""
+        while b"\\r\\n\\r\\n" not in req:
+            req += conn.recv(4096)
+        hdr_part, left = req.split(b"\\r\\n\\r\\n", 1)
+        ws_key = ""
+        for line in hdr_part.decode().split("\\r\\n"):
+            if line.lower().startswith("sec-websocket-key:"):
+                ws_key = line.split(":", 1)[1].strip()
+        accept = base64.b64encode(hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        conn.sendall(
+            f"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {accept}\\r\\n\\r\\n".encode()
+        )
+
+        # Write `.device_id` only at login time (after WS handshake).
+        with open(os.path.join(data_dir, ".device_id"), "w") as f:
+            f.write("late-device-456")
+        send_text(conn, {"type": "auth_state", "logged_in": True})
+
+        while running:
+            try:
+                head, left = recv_exact(conn, left, 2)
+                opcode = head[0] & 0x0F
+                masked = bool(head[1] & 0x80)
+                length = head[1] & 0x7F
+                if length == 126:
+                    ext, left = recv_exact(conn, left, 2)
+                    length = struct.unpack("!H", ext)[0]
+                mask_key = b""
+                if masked:
+                    mask_key, left = recv_exact(conn, left, 4)
+                payload, left = recv_exact(conn, left, length)
+                if masked:
+                    payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+                if opcode == 8:
+                    break
+                if opcode == 1:
+                    with open(\(Self.pyString(cmdLogURL.path)), "a") as f:
+                        f.write(payload.decode("utf-8") + "\\n")
+            except Exception:
+                break
+        """
+        try fakeSoloist.write(to: binURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binURL.path)
+
+        var events: [EngineEvent] = []
+        let config = EngineConfiguration(
+            deviceName: "PicoSpotLateDeviceTest",
+            dataDir: dataDir.path,
+            cacheDir: cacheDir.path,
+            initialVolume: 52428,
+            binaryURL: binURL
+        )
+        let bridge = EngineBridge(configuration: config) { event in
+            events.append(event)
+        }
+        defer { bridge.shutdown() }
+
+        bridge.start(apiKey: nil)
+
+        let discovered = await waitUntil(timeout: 10) {
+            bridge.isLoggedIn && bridge.deviceID == "late-device-456"
+        }
+        #expect(discovered)
+        #expect(events.contains(.connectionChanged(.connected, deviceID: "late-device-456")))
+
+        // Explicit `activate()` must send only `activate` (never a standalone `play`).
+        #expect(bridge.activate())
+        var commands: [String] = []
+        let gotActivate = await waitUntil(timeout: 5) {
+            guard let raw = try? String(contentsOf: cmdLogURL, encoding: .utf8) else { return false }
+            commands = raw.split(separator: "\n").compactMap { Self.commandName(from: String($0)) }
+            return commands.contains("activate")
+        }
+        #expect(gotActivate)
+        #expect(commands == ["activate"])
+    }
+
     private func waitUntil(timeout: TimeInterval,
                            poll: Duration = .milliseconds(10),
                            condition: () -> Bool) async -> Bool {

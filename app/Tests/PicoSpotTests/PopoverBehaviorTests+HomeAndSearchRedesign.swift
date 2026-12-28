@@ -792,4 +792,71 @@ extension PopoverBehaviorTests {
         vc.clearLibraryCache()
         #expect(vc.debugRecentSearchCount == 0)
     }
+
+    @Test func enteringLikedSongsFromHomeAndActivatingTrackPreservesLikedSongsContextSentinel() async throws {
+        let historyJSON = """
+        {
+          "items": [
+            {
+              "track":{"id":"r1","uri":"spotify:track:r1","name":"Recent Track","duration_ms":1000,"album":{"id":"alb1","uri":"spotify:album:alb1","name":"Album One"}}
+            }
+          ]
+        }
+        """
+        let likedJSON = """
+        {
+          "items": [
+            {"track":{"id":"l0","uri":"spotify:track:l0","name":"Liked Zero","duration_ms":1000}},
+            {"track":{"id":"l1","uri":"spotify:track:l1","name":"Liked One","duration_ms":1000}},
+            {"track":{"id":"l2","uri":"spotify:track:l2","name":"Liked Two","duration_ms":1000}}
+          ],
+          "next": null
+        }
+        """
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/me/player/recently-played":
+                return (response, Data(historyJSON.utf8))
+            case "/v1/me/tracks":
+                return (response, Data(likedJSON.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+
+        var played: (SpotifyTrack, String?, [String]?, Int?)?
+        let (vc, session) = makeController(configure: { actions in
+            actions.onPlayTrack = { track, contextURI, uris, offsetPosition, _ in
+                played = (track, contextURI, uris, offsetPosition)
+            }
+        })
+        defer {
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.handlePopoverWillShow()
+        // Home rows: [Header("Jump Back In"), Liked Songs, Album One, Header("Recently Played"), Recent Track]
+        try await waitUntil { vc.debugRowCount == 5 }
+        #expect(vc.debugLibraryDestination == .home)
+        #expect(vc.debugSelectedRow == 1) // Liked Songs is first selectable row
+
+        // Enter Liked Songs from Home via Return key.
+        _ = vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+        try await waitUntil { vc.debugLibraryDestination == .liked && vc.debugRowCount == 3 }
+
+        // Move down to index 1 ("Liked One") with shuffle OFF and activate it.
+        _ = vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 125))
+        #expect(vc.debugSelectedRow == 1)
+        _ = vc.debugHandleKeyDown(try makeKeyEvent(keyCode: 36))
+
+        let result = try #require(played)
+        #expect(result.0.uri == "spotify:track:l1")
+        #expect(result.1 == SpotifyWebAPIClient.likedSongsContextSentinel)
+        #expect(result.2 == ["spotify:track:l1", "spotify:track:l2"])
+        #expect(result.3 == 1)
+    }
 }

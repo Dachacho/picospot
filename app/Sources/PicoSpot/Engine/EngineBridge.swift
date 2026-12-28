@@ -737,6 +737,13 @@ final class EngineBridge {
     // MARK: Playback Controls
 
     @discardableResult
+    func activate() -> Bool {
+        guard isConnected else { return false }
+        sendCommand("activate")
+        return true
+    }
+
+    @discardableResult
     func playURI(_ uri: String) -> Bool {
         guard isConnected else { return false }
         sendCommand("activate")
@@ -877,13 +884,9 @@ final class EngineBridge {
         guard !isShutdown else { return }
         teardownSocket()
 
-        if deviceID == nil || deviceID?.isEmpty == true {
-            let deviceIDURL = URL(fileURLWithPath: configuration.dataDir).appendingPathComponent(".device_id")
-            if let persistedID = try? String(contentsOf: deviceIDURL, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !persistedID.isEmpty {
-                deviceID = persistedID
-            }
+        if deviceID == nil || deviceID?.isEmpty == true,
+           let persistedID = readPersistedDeviceID() {
+            deviceID = persistedID
         }
 
         let config = URLSessionConfiguration.ephemeral
@@ -1036,6 +1039,16 @@ final class EngineBridge {
         }
     }
 
+    private func readPersistedDeviceID() -> String? {
+        let deviceIDURL = URL(fileURLWithPath: configuration.dataDir).appendingPathComponent(".device_id")
+        guard let persistedID = try? String(contentsOf: deviceIDURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !persistedID.isEmpty else {
+            return nil
+        }
+        return persistedID
+    }
+
     private func handleWebSocketText(_ text: String) {
         let events = SoloistProtocol.parseEvents(
             from: text,
@@ -1047,6 +1060,13 @@ final class EngineBridge {
         for event in events {
             if case .authStateChanged(let loggedIn) = event {
                 isLoggedIn = loggedIn
+                if loggedIn, (deviceID == nil || deviceID?.isEmpty == true),
+                   let persistedID = readPersistedDeviceID() {
+                    deviceID = persistedID
+                    if isConnected {
+                        emit(.connectionChanged(.connected, deviceID: persistedID))
+                    }
+                }
             }
             emit(event)
         }

@@ -438,4 +438,238 @@ struct AppShellTests {
         #expect(playedByURIs)
         #expect(calls == ["uri", "pos", "uris:spotify:track:abc,spotify:track:def"])
     }
+
+    @Test func playbackStarterActivatesDeviceAndRetriesLikedSongsCollectionOn404() async throws {
+        var calls: [String] = []
+        var activated = false
+
+        let played = try await PlaybackStarter.playTrackViaWebAPI(
+            trackURI: "spotify:track:abc",
+            contextURI: SpotifyWebAPIClient.likedSongsContextSentinel,
+            fallbackURIs: ["spotify:track:abc", "spotify:track:def"],
+            offsetPosition: 13,
+            postActivateRetryDelay: .zero,
+            activateDevice: {
+                calls.append("activate")
+                activated = true
+                return true
+            },
+            resolveCollectionURI: { "spotify:user:alice:collection" },
+            playContextWithURI: { context, offsetURI in
+                calls.append("uri:\(context)#\(offsetURI)")
+                if !activated {
+                    throw SpotifyAPIError.httpError(status: 404, body: #"{"error":{"status":404,"message":"Player command failed: No active device found"}}"#)
+                }
+            },
+            playContextWithPosition: { context, position in
+                calls.append("pos:\(context)#\(position)")
+            },
+            playURIs: { uris in
+                calls.append("uris:\(uris.count)")
+            }
+        )
+
+        #expect(played)
+        // Must activate Soloist and retry the full Liked Songs collection context
+        // instead of degrading to offsetPosition, uris, or single-track fallback.
+        #expect(calls == [
+            "uri:spotify:user:alice:collection#spotify:track:abc",
+            "activate",
+            "uri:spotify:user:alice:collection#spotify:track:abc",
+        ])
+    }
+
+    @Test func playbackStarterRetriesOnceAfterPostActivateDelayWhenConnectEdgeStillReturns404() async throws {
+        var calls: [String] = []
+        var attempts = 0
+
+        let played = try await PlaybackStarter.playTrackViaWebAPI(
+            trackURI: "spotify:track:abc",
+            contextURI: SpotifyWebAPIClient.likedSongsContextSentinel,
+            fallbackURIs: ["spotify:track:abc", "spotify:track:def"],
+            offsetPosition: 5,
+            postActivateRetryDelay: .milliseconds(5),
+            activateDevice: {
+                calls.append("activate")
+                return true
+            },
+            resolveCollectionURI: { "spotify:user:alice:collection" },
+            playContextWithURI: { _, _ in
+                attempts += 1
+                calls.append("uri:\(attempts)")
+                if attempts <= 2 {
+                    throw SpotifyAPIError.httpError(status: 404, body: "Device not found")
+                }
+            },
+            playContextWithPosition: { _, _ in
+                calls.append("pos")
+            },
+            playURIs: { _ in
+                calls.append("uris")
+            }
+        )
+
+        #expect(played)
+        #expect(calls == ["uri:1", "activate", "uri:2", "uri:3"])
+    }
+
+    @Test func playbackStarterActivatesOnceWhenCollectionItselfReturns404AndFallsBackGracefully() async throws {
+        var calls: [String] = []
+        var activateCount = 0
+
+        let played = try await PlaybackStarter.playTrackViaWebAPI(
+            trackURI: "spotify:track:abc",
+            contextURI: SpotifyWebAPIClient.likedSongsContextSentinel,
+            fallbackURIs: ["spotify:track:abc", "spotify:track:def"],
+            offsetPosition: 3,
+            postActivateRetryDelay: .zero,
+            activateDevice: {
+                activateCount += 1
+                calls.append("activate")
+                return true
+            },
+            resolveCollectionURI: { "spotify:user:alice:collection" },
+            playContextWithURI: { _, _ in
+                calls.append("uri")
+                throw SpotifyAPIError.httpError(status: 404, body: "Not found")
+            },
+            playContextWithPosition: { _, _ in
+                calls.append("pos")
+                throw SpotifyAPIError.httpError(status: 404, body: "Not found")
+            },
+            playURIs: { uris in
+                calls.append("uris:\(uris.count)")
+            }
+        )
+
+        #expect(played)
+        #expect(activateCount == 1)
+        #expect(calls == ["uri", "activate", "uri", "uri", "pos", "uris:2"])
+    }
+
+    @Test func playbackStarterActivatesOn404ForPlaylistContextAndPlayContextButNotOn400() async throws {
+        var calls: [String] = []
+        var activated = false
+
+        let played = try await PlaybackStarter.playTrackViaWebAPI(
+            trackURI: "spotify:track:t1",
+            contextURI: "spotify:playlist:p1",
+            fallbackURIs: nil,
+            offsetPosition: nil,
+            postActivateRetryDelay: .zero,
+            activateDevice: {
+                calls.append("activate")
+                activated = true
+                return true
+            },
+            resolveCollectionURI: { nil },
+            playContextWithURI: { context, offsetURI in
+                calls.append("play:\(context)#\(offsetURI)")
+                if !activated {
+                    throw SpotifyAPIError.httpError(status: 404, body: "Device not found")
+                }
+            },
+            playContextWithPosition: { _, _ in },
+            playURIs: { _ in }
+        )
+        #expect(played)
+        #expect(calls == [
+            "play:spotify:playlist:p1#spotify:track:t1",
+            "activate",
+            "play:spotify:playlist:p1#spotify:track:t1",
+        ])
+
+        // playContextViaWebAPI also activates & retries on 404.
+        calls.removeAll()
+        activated = false
+        try await PlaybackStarter.playContextViaWebAPI(
+            contextURI: "spotify:album:a1",
+            postActivateRetryDelay: .zero,
+            activateDevice: {
+                calls.append("activate")
+                activated = true
+                return true
+            },
+            playContext: { uri in
+                calls.append("ctx:\(uri)")
+                if !activated {
+                    throw SpotifyAPIError.httpError(status: 503, body: "Service unavailable")
+                }
+            }
+        )
+        #expect(calls == ["ctx:spotify:album:a1", "activate", "ctx:spotify:album:a1"])
+
+        // HTTP 400 is not a recoverable device error -> must not trigger activation.
+        var activateCalls = 0
+        do {
+            try await PlaybackStarter.playContextViaWebAPI(
+                contextURI: "spotify:album:a1",
+                postActivateRetryDelay: .zero,
+                activateDevice: {
+                    activateCalls += 1
+                    return true
+                },
+                playContext: { _ in
+                    throw SpotifyAPIError.httpError(status: 400, body: "Bad request")
+                }
+            )
+            Issue.record("Expected HTTP 400 to rethrow")
+        } catch let SpotifyAPIError.httpError(status, _) {
+            #expect(status == 400)
+        }
+        #expect(activateCalls == 0)
+    }
+
+    @Test func soloistActivationCoordinatorWakesImmediatelyOnActiveAndHandlesResetAndCancel() async throws {
+        let coordinator = SoloistActivationCoordinator(timeout: .seconds(5))
+
+        // 1. Disconnected sendActivate returns false immediately.
+        let failed = await coordinator.activateAndWait { false }
+        #expect(!failed)
+
+        // 2. Wakes immediately when push `updateActive(true)` arrives (well before 5s timeout).
+        var sentActivate = false
+        let waitTask = Task {
+            await coordinator.activateAndWait {
+                sentActivate = true
+                return true
+            }
+        }
+        try await waitUntil { sentActivate }
+        coordinator.updateActive(true)
+        #expect(await waitTask.value == true)
+
+        // 3. When already active, returns immediately after sending activate.
+        let alreadyActive = await coordinator.activateAndWait { true }
+        #expect(alreadyActive)
+
+        // 4. Resetting (disconnect) resolves pending waiters with false.
+        coordinator.updateActive(false)
+        sentActivate = false
+        let resetTask = Task {
+            await coordinator.activateAndWait {
+                sentActivate = true
+                return true
+            }
+        }
+        try await waitUntil { sentActivate }
+        coordinator.reset()
+        #expect(await resetTask.value == false)
+
+        // 5. Task cancellation resolves waiter with false without hanging.
+        sentActivate = false
+        let cancelTask = Task {
+            await coordinator.activateAndWait {
+                sentActivate = true
+                return true
+            }
+        }
+        try await waitUntil { sentActivate }
+        cancelTask.cancel()
+        #expect(await cancelTask.value == false)
+
+        // 6. Timeout while still connected resolves true so caller still retries Web API.
+        let shortTimeout = SoloistActivationCoordinator(timeout: .milliseconds(25))
+        #expect(await shortTimeout.activateAndWait { true } == true)
+    }
 }

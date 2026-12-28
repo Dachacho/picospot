@@ -76,8 +76,8 @@ MUTANTS = [
         5,
         "EngineBridge: disable .device_id fallback",
         "Sources/PicoSpot/Engine/EngineBridge.swift",
-        "if deviceID == nil || deviceID?.isEmpty == true {",
-        "if !__isMutant(5) && (deviceID == nil || deviceID?.isEmpty == true) {",
+        "    private func readPersistedDeviceID() -> String? {",
+        "    private func readPersistedDeviceID() -> String? {\n        if __isMutant(5) { return nil }",
         "EngineBridgeIntegrationTests/fullProcessAndWebSocketLifecycleIntegration",
     ),
     (
@@ -303,6 +303,22 @@ MUTANTS = [
         'albumID.hasPrefix("spotify:") ? albumID : "spotify:album:\\(albumID)"',
         'albumID.hasPrefix("spotify:") ? albumID : (__isMutant(33) ? "spotify:track:\\(albumID)" : "spotify:album:\\(albumID)")',
         "SpotifyModelsTests",
+    ),
+    (
+        34,
+        "PlaybackStarter: disable device activation retry on HTTP 404",
+        "Sources/PicoSpot/AppDelegate.swift",
+        "return status == 404 || status == 502 || status == 503 || status == 504",
+        "return (!__isMutant(34) && status == 404) || status == 502 || status == 503 || status == 504",
+        "AppShellTests/playbackStarterActivatesDeviceAndRetriesLikedSongsCollectionOn404",
+    ),
+    (
+        35,
+        "EngineBridge: disable .device_id reload on auth_state logged_in",
+        "Sources/PicoSpot/Engine/EngineBridge.swift",
+        "if loggedIn, (deviceID == nil || deviceID?.isEmpty == true),",
+        "if !__isMutant(35), loggedIn, (deviceID == nil || deviceID?.isEmpty == true),",
+        "EngineBridgeIntegrationTests/deviceIDWrittenAfterAuthIsDiscoveredAndActivateSendsOnlyActivateCommand",
     ),
 ]
 
