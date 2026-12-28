@@ -155,7 +155,7 @@ final class MediaKeyController: NSObject {
         durationMs = track?.durationMs ?? 0
         elapsedMs = 0
         self.artwork = artwork
-        cachedMediaArtwork = artwork.map { Self.makeMediaArtwork(for: $0) }
+        cachedMediaArtwork = artwork.map { makeMediaArtwork(for: $0) }
         let liked = isLiked ?? false
         self.isLiked = liked
         MPRemoteCommandCenter.shared().likeCommand.isActive = liked
@@ -171,7 +171,7 @@ final class MediaKeyController: NSObject {
 
     func setArtwork(_ image: NSImage?) {
         artwork = image
-        cachedMediaArtwork = image.map { Self.makeMediaArtwork(for: $0) }
+        cachedMediaArtwork = image.map { makeMediaArtwork(for: $0) }
         pushNowPlayingInfo()
     }
 
@@ -275,11 +275,35 @@ final class MediaKeyController: NSObject {
         init(_ image: NSImage) { self.image = image }
     }
 
-    /// Creates `MPMediaItemArtwork` outside `@MainActor` so `MPNowPlayingInfoCenter`
-    /// can safely invoke the request handler on its internal background queue.
-    nonisolated private static func makeMediaArtwork(for image: NSImage) -> MPMediaItemArtwork {
-        let box = SendableImageBox(image)
-        return MPMediaItemArtwork(boundsSize: image.size) { _ in
+    private final class SendableCGImageBox: @unchecked Sendable {
+        let cgImage: CGImage
+        let size: NSSize
+        init(_ cgImage: CGImage, size: NSSize) {
+            self.cgImage = cgImage
+            self.size = size
+        }
+    }
+
+    /// Snapshots the immutable `CGImage` on `@MainActor` so `MPNowPlayingInfoCenter`'s
+    /// background request handler builds an isolated `NSImage` without ever touching
+    /// the main-thread `NSImage` shared with `ArtworkCache` and `NowPlayingView`.
+    private func makeMediaArtwork(for image: NSImage) -> MPMediaItemArtwork {
+        let size = image.size
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return Self.makeMediaArtwork(from: SendableCGImageBox(cgImage, size: size))
+        }
+        return Self.makeMediaArtwork(fallback: SendableImageBox(image), boundsSize: size)
+    }
+
+    nonisolated private static func makeMediaArtwork(from box: SendableCGImageBox) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: box.size) { _ in
+            NSImage(cgImage: box.cgImage, size: box.size)
+        }
+    }
+
+    nonisolated private static func makeMediaArtwork(fallback box: SendableImageBox,
+                                                     boundsSize: NSSize) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: boundsSize) { _ in
             box.image
         }
     }

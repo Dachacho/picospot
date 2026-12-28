@@ -35,7 +35,7 @@ final class TopResultRowView: NSTableCellView {
     var onPlay: (() -> Void)?
 
     private let cardView = NSView()
-    private let cover = NSImageView()
+    private let cover = CoverArtworkView(cornerRadius: 6, placeholderSymbol: "music.note", placeholderPointSize: 18)
     private let titleLabel = NSTextField(labelWithString: "")
     private let badgeView = NSView()
     private let badgeLabel = NSTextField(labelWithString: "")
@@ -56,10 +56,6 @@ final class TopResultRowView: NSTableCellView {
         cardView.layer?.borderWidth = 0.5
         addSubview(cardView)
 
-        cover.wantsLayer = true
-        cover.layer?.masksToBounds = true
-        cover.layer?.cornerCurve = .continuous
-        cover.layer?.borderWidth = 0.5
         cover.setAccessibilityElement(false)
         cardView.addSubview(cover)
 
@@ -118,9 +114,6 @@ final class TopResultRowView: NSTableCellView {
         }
         badgeLabel.textColor = PicoSpotTheme.secondaryText
         subtitleLabel.textColor = PicoSpotTheme.secondaryText
-        if cover.imageScaling == .scaleNone {
-            cover.contentTintColor = PicoSpotTheme.tertiaryText
-        }
         needsDisplay = true
     }
 
@@ -129,11 +122,10 @@ final class TopResultRowView: NSTableCellView {
             cardView.layer?.backgroundColor = PicoSpotTheme.fieldFill.cgColor
             cardView.layer?.borderColor = PicoSpotTheme.innerRim.cgColor
             cardView.layer?.borderWidth = PicoSpotTheme.isHighContrast ? 1.0 : 0.5
-            cover.layer?.backgroundColor = PicoSpotTheme.coverPlaceholderFill.cgColor
-            cover.layer?.borderColor = PicoSpotTheme.coverInnerEdge.cgColor
             badgeView.layer?.backgroundColor = PicoSpotTheme.keycapFill.cgColor
             playButton.layer?.backgroundColor = (activeAccent ?? PicoSpotTheme.primaryInk).cgColor
         }
+        cover.refreshAppearance()
         playButton.contentTintColor = PicoSpotTheme.solidSurface
     }
 
@@ -183,11 +175,11 @@ final class TopResultRowView: NSTableCellView {
             activeAccent = accent
             isPlayingTrack = accent != nil && isPlaying
             titleLabel.textColor = accent ?? PicoSpotTheme.primaryInk
-            cover.layer?.cornerRadius = 6
+            cover.cornerRadius = 6
         case .artist:
-            cover.layer?.cornerRadius = 26
+            cover.cornerRadius = 26
         case .album, .playlist:
-            cover.layer?.cornerRadius = 6
+            cover.cornerRadius = 6
         }
 
         let symbolName = isPlayingTrack ? "pause.fill" : "play.fill"
@@ -205,23 +197,17 @@ final class TopResultRowView: NSTableCellView {
         needsLayout = true
 
         if let artworkURL, let cached = cache.cachedImage(for: artworkURL, maxPixelSize: 80) {
-            cover.contentTintColor = nil
-            cover.imageScaling = .scaleProportionallyUpOrDown
-            cover.image = cached
+            cover.setImage(cached)
             return
         }
-        cover.imageScaling = .scaleNone
-        cover.contentTintColor = PicoSpotTheme.tertiaryText
-        cover.image = NSImage(systemSymbolName: kind.placeholderSymbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 18, weight: .regular))
+        cover.setPlaceholder(symbol: kind.placeholderSymbol, pointSize: 18)
+        cover.setImage(nil)
         guard let artworkURL else { return }
         artworkTask = Task { [weak self] in
             guard !Task.isCancelled,
                   let image = await cache.image(for: artworkURL, maxPixelSize: 80),
                   !Task.isCancelled, let self else { return }
-            cover.contentTintColor = nil
-            cover.imageScaling = .scaleProportionallyUpOrDown
-            cover.image = image
+            cover.setImage(image)
         }
     }
 
@@ -239,6 +225,7 @@ final class TopResultRowView: NSTableCellView {
     var debugTitleText: String { titleLabel.stringValue }
     var debugTrailingText: String { subtitleLabel.stringValue }
     var debugBadgeText: String { badgeLabel.stringValue }
+    var debugCoverView: CoverArtworkView { cover }
     func debugClickPlay() { playPressed() }
 
     override func prepareForReuse() {
@@ -252,7 +239,7 @@ final class TopResultRowView: NSTableCellView {
         onPlay = nil
         activeAccent = nil
         isPlayingTrack = false
-        cover.image = nil
+        cover.setImage(nil)
         titleLabel.stringValue = ""
         titleLabel.textColor = PicoSpotTheme.primaryInk
         badgeLabel.stringValue = ""

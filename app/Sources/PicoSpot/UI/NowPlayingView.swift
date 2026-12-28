@@ -29,8 +29,13 @@ final class NowPlayingView: NSView {
     }
 
     // Cover & Metadata
-    private let coverContainer = NSView()
-    private let artworkView = NSImageView()
+    private let coverView = CoverArtworkView(
+        frame: NSRect(x: 16, y: 13, width: 40, height: 40),
+        cornerRadius: 7,
+        placeholderSymbol: "music.note",
+        placeholderPointSize: 18,
+        placeholderAccessibility: "No artwork"
+    )
     private let titleLabel = NSTextField(labelWithString: "Not Playing")
     private let artistLabel = ClickableArtistLabel(frame: .zero)
     private let heartButton = QuietSymbolButton()
@@ -84,18 +89,7 @@ final class NowPlayingView: NSView {
 
     private func setupViews() {
         wantsLayer = true
-        coverContainer.wantsLayer = true
-        coverContainer.layer?.cornerRadius = 7
-        coverContainer.layer?.cornerCurve = .continuous
-        coverContainer.layer?.masksToBounds = true
-        coverContainer.layer?.borderWidth = 0.5
-        coverContainer.frame = NSRect(x: 16, y: 13, width: 40, height: 40)
-        addSubview(coverContainer)
-
-        artworkView.imageFrameStyle = .none
-        artworkView.frame = coverContainer.bounds
-        artworkView.autoresizingMask = [.width, .height]
-        coverContainer.addSubview(artworkView)
+        addSubview(coverView)
 
         titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         titleLabel.textColor = PicoSpotTheme.primaryInk
@@ -192,7 +186,7 @@ final class NowPlayingView: NSView {
         PicoSpotTheme.playerFill.setFill()
         player.fill()
         if accent !== PicoSpotTheme.fallbackAccent {
-            let center = NSPoint(x: coverContainer.frame.midX, y: coverContainer.frame.midY)
+            let center = NSPoint(x: coverView.frame.midX, y: coverView.frame.midY)
             let wash = NSGradient(starting: accent.withAlphaComponent(0.115), ending: accent.withAlphaComponent(0))
             NSGraphicsContext.saveGraphicsState()
             player.clip()
@@ -236,10 +230,7 @@ final class NowPlayingView: NSView {
     }
 
     private func updateLayerColors() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.coverContainer.layer?.backgroundColor = PicoSpotTheme.coverPlaceholderFill.cgColor
-            self.coverContainer.layer?.borderColor = PicoSpotTheme.coverInnerEdge.cgColor
-        }
+        coverView.refreshAppearance()
         needsDisplay = true
     }
 
@@ -363,17 +354,7 @@ final class NowPlayingView: NSView {
     }
 
     func setArtwork(_ image: NSImage?) {
-        if let image {
-            artworkView.imageScaling = .scaleProportionallyUpOrDown
-            artworkView.image = image
-            artworkView.contentTintColor = nil
-        } else {
-            artworkView.imageScaling = .scaleNone
-            let config = NSImage.SymbolConfiguration(pointSize: 18, weight: .regular)
-            artworkView.image = NSImage(systemSymbolName: "music.note", accessibilityDescription: "No artwork")?
-                .withSymbolConfiguration(config)
-            artworkView.contentTintColor = PicoSpotTheme.tertiaryText
-        }
+        coverView.setImage(image)
     }
 
     func setPlaybackState(_ state: PlaybackState) {
@@ -539,6 +520,7 @@ final class NowPlayingView: NSView {
     var debugShowsActiveDeviceIndicator: Bool { activeDeviceName != nil }
     var debugIsMuted: Bool { isMuted }
     var debugArtistLabel: ClickableArtistLabel { artistLabel }
+    var debugCoverView: CoverArtworkView { coverView }
 
     func debugClickShuffle() { shuffleButton.performClick(nil) }
     func debugClickRepeat() { repeatButton.performClick(nil) }

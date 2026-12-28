@@ -94,7 +94,7 @@ final class TrackRowView: NSTableCellView {
         }
     }
 
-    private let cover = NSImageView()
+    private let cover = CoverArtworkView(cornerRadius: 5, placeholderSymbol: "music.note", placeholderPointSize: 13)
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let durationLabel = NSTextField(labelWithString: "")
@@ -116,10 +116,6 @@ final class TrackRowView: NSTableCellView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        cover.wantsLayer = true
-        cover.layer?.masksToBounds = true
-        cover.layer?.cornerCurve = .continuous
-        cover.layer?.borderWidth = 0.5
         cover.setAccessibilityElement(false)
 
         for label in [titleLabel, subtitleLabel, durationLabel] {
@@ -166,7 +162,7 @@ final class TrackRowView: NSTableCellView {
                         likeButton, queueButton, quickPlayButton, removeRecentButton] {
             addSubview(subview)
         }
-        updateCoverColors()
+        cover.refreshAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -176,22 +172,12 @@ final class TrackRowView: NSTableCellView {
         refreshAccessibilityAppearance()
     }
 
-    private func updateCoverColors() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            cover.layer?.backgroundColor = PicoSpotTheme.coverPlaceholderFill.cgColor
-            cover.layer?.borderColor = PicoSpotTheme.coverInnerEdge.cgColor
-        }
-    }
-
     /// Re-resolves layer and dynamic text colors after display options change live.
     func refreshAccessibilityAppearance() {
-        updateCoverColors()
+        cover.refreshAppearance()
         subtitleLabel.textColor = PicoSpotTheme.secondaryText
         durationLabel.textColor = PicoSpotTheme.tertiaryText
         chevron.contentTintColor = PicoSpotTheme.tertiaryText
-        if !isBack, cover.imageScaling == .scaleNone {
-            cover.contentTintColor = PicoSpotTheme.tertiaryText
-        }
         needsDisplay = true
     }
 
@@ -301,7 +287,7 @@ final class TrackRowView: NSTableCellView {
         var symbol = "music.note"
         var state = ""
         var kind = "Song"
-        cover.layer?.cornerRadius = 5
+        cover.cornerRadius = 5
         switch style {
         case let .track(durationMs, accent, isPlaying):
             kind = "Song"
@@ -331,7 +317,7 @@ final class TrackRowView: NSTableCellView {
         case .artist:
             kind = "Artist"
             symbol = "person.fill"
-            cover.layer?.cornerRadius = 16
+            cover.cornerRadius = 16
             showsChevronWhenResting = true
             chevron.isHidden = false
         case .album:
@@ -364,23 +350,17 @@ final class TrackRowView: NSTableCellView {
 
         guard !isBack else { return }
         if let artworkURL, let cached = cache.cachedImage(for: artworkURL, maxPixelSize: 80) {
-            cover.contentTintColor = nil
-            cover.imageScaling = .scaleProportionallyUpOrDown
-            cover.image = cached
+            cover.setImage(cached)
             return
         }
-        cover.imageScaling = .scaleNone
-        cover.contentTintColor = PicoSpotTheme.tertiaryText
-        cover.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        cover.setPlaceholder(symbol: symbol, pointSize: 13)
+        cover.setImage(nil)
         guard let artworkURL else { return }
         artworkTask = Task { [weak self] in
             guard !Task.isCancelled,
                   let image = await cache.image(for: artworkURL, maxPixelSize: 80),
                   !Task.isCancelled, let self else { return }
-            cover.contentTintColor = nil
-            cover.imageScaling = .scaleProportionallyUpOrDown
-            cover.image = image
+            cover.setImage(image)
         }
     }
 
@@ -394,7 +374,8 @@ final class TrackRowView: NSTableCellView {
     var debugTrailingText: String { subtitleLabel.stringValue }
     var debugDuration: String { durationLabel.stringValue }
     var debugShowsPlayingBars: Bool { !playingBars.isHidden }
-    var debugThumbnail: NSImage? { cover.imageScaling == .scaleNone ? nil : cover.image }
+    var debugThumbnail: NSImage? { cover.image }
+    var debugCoverView: CoverArtworkView { cover }
     func debugClickLike() { likePressed() }
     func debugClickQueue() { queuePressed() }
     func debugClickQuickPlay() { quickPlayPressed() }
@@ -408,7 +389,7 @@ final class TrackRowView: NSTableCellView {
     func resetContent() {
         artworkTask?.cancel()
         artworkTask = nil
-        cover.image = nil
+        cover.setImage(nil)
         cover.isHidden = false
         if showsPlayingBarsWhenResting {
             titleLabel.textColor = PicoSpotTheme.primaryInk

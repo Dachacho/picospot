@@ -197,6 +197,91 @@ struct NowPlayingAndActionsTests {
         #expect(view.debugDevicesTooltip == "Switch Spotify Connect device")
     }
 
+    // MARK: NowPlayingView & CoverArtworkView — full-bleed cover rendering
+
+    private func makeSolidCoverImage(width: Int, height: Int, red: CGFloat, green: CGFloat, blue: CGFloat) throws -> NSImage {
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: red, green: green, blue: blue, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let cgImage = try #require(ctx.makeImage())
+        return NSImage(cgImage: cgImage, size: NSSize(width: width, height: height))
+    }
+
+    @Test func nowPlayingArtworkFillsFullCoverBoundsAcrossPlaceholderTransitions() throws {
+        let view = makeNowPlaying()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: NowPlayingView.height),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+        window.layoutIfNeeded()
+
+        let cover = view.debugCoverView
+        #expect(cover.frame.size == NSSize(width: 40, height: 40))
+        #expect(cover.debugIsShowingPlaceholder)
+        #expect(!cover.debugHasArtworkContents)
+
+        let squareArt = try makeSolidCoverImage(width: 128, height: 128, red: 0.95, green: 0.15, blue: 0.15)
+        view.setArtwork(squareArt)
+        window.layoutIfNeeded()
+        #expect(!cover.debugIsShowingPlaceholder)
+        #expect(cover.debugHasArtworkContents)
+        #expect(cover.debugArtworkFrame == NSRect(x: 0, y: 0, width: 40, height: 40))
+        #expect(cover.debugArtworkContentsGravity == .resizeAspectFill)
+
+        // Verify the actual rendered bitmap fills all four edges (not shrunk to top-center).
+        let rep = try #require(cover.bitmapImageRepForCachingDisplay(in: cover.bounds))
+        cover.cacheDisplay(in: cover.bounds, to: rep)
+        let w = rep.pixelsWide
+        let h = rep.pixelsHigh
+        for (px, py) in [(w / 2, h / 2), (w / 2, h - 6), (6, h / 2), (w - 6, h / 2)] {
+            let color = try #require(rep.colorAt(x: px, y: py)?.usingColorSpace(.sRGB))
+            #expect(color.redComponent > 0.7, "Expected red cover fill at (\(px), \(py)), got \(color)")
+        }
+
+        // Clearing artwork releases layer contents and restores the placeholder.
+        view.setArtwork(nil)
+        #expect(cover.debugIsShowingPlaceholder)
+        #expect(!cover.debugHasArtworkContents)
+
+        // Transitioning back with a non-square cover still fills full 40×40 bounds.
+        let wideArt = try makeSolidCoverImage(width: 128, height: 40, red: 0.1, green: 0.85, blue: 0.2)
+        view.setArtwork(wideArt)
+        window.layoutIfNeeded()
+        #expect(!cover.debugIsShowingPlaceholder)
+        #expect(cover.debugHasArtworkContents)
+        #expect(cover.debugArtworkFrame == NSRect(x: 0, y: 0, width: 40, height: 40))
+
+        let wideRep = try #require(cover.bitmapImageRepForCachingDisplay(in: cover.bounds))
+        cover.cacheDisplay(in: cover.bounds, to: wideRep)
+        let bottomColor = try #require(wideRep.colorAt(x: wideRep.pixelsWide / 2, y: wideRep.pixelsHigh - 6)?.usingColorSpace(.sRGB))
+        #expect(bottomColor.greenComponent > 0.65)
+    }
+
+    @Test func coverArtworkViewSyncsArtworkFrameWhenResizedFromZero() throws {
+        let cover = CoverArtworkView(cornerRadius: 5, placeholderSymbol: "music.note", placeholderPointSize: 13)
+        let art = try makeSolidCoverImage(width: 80, height: 80, red: 0.2, green: 0.4, blue: 0.9)
+        cover.setImage(art)
+        cover.frame = NSRect(x: 16, y: 8, width: 32, height: 32)
+        cover.layoutSubtreeIfNeeded()
+
+        #expect(cover.debugArtworkFrame == NSRect(x: 0, y: 0, width: 32, height: 32))
+        #expect(cover.debugArtworkContentsGravity == .resizeAspectFill)
+        #expect(cover.debugHasArtworkContents)
+        #expect(!cover.debugIsShowingPlaceholder)
+    }
+
     // MARK: ClickableArtistLabel accessibility
 
     @Test func clickableArtistLabelSwitchesRoleAndRespondsToKeyboardAndAccessibilityPress() throws {

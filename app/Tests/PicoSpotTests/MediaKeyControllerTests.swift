@@ -210,4 +210,33 @@ struct MediaKeyControllerTests {
         #expect(center.playCommand.isEnabled)
         #expect(controller.buildNowPlayingInfo() != nil)
     }
+
+    @Test("MPMediaItemArtwork request handler returns an isolated NSImage backed by the same CGImage")
+    func mediaArtworkHandlerIsolatesNSImageFromMainThreadCache() throws {
+        let controller = MediaKeyController()
+        defer { controller.unregisterCommands() }
+
+        let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 128,
+            height: 128,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 128, height: 128))
+        let cg = try #require(ctx.makeImage())
+        let original = NSImage(cgImage: cg, size: NSSize(width: 128, height: 128))
+
+        controller.updateTrack(makeTrack(), artwork: original, isLiked: false)
+        let info = try #require(controller.buildNowPlayingInfo())
+        let mediaArtwork = try #require(info[MPMediaItemPropertyArtwork] as? MPMediaItemArtwork)
+        let rendered = try #require(mediaArtwork.image(at: CGSize(width: 128, height: 128)))
+
+        #expect(rendered !== original)
+        #expect(rendered.size == NSSize(width: 128, height: 128))
+    }
 }
