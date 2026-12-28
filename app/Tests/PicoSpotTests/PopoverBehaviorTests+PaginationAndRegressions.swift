@@ -619,6 +619,44 @@ extension PopoverBehaviorTests {
         #expect(vc.debugBannerText.isEmpty)
     }
 
+    @Test func loadMoreArtistAlbumsDoesNotDuplicateInitialPageWhileArtistIsLoading() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch url.path {
+            case "/v1/artists/ar1/top-tracks":
+                return (response, Data(#"{"tracks":[]}"#.utf8))
+            case "/v1/artists/ar1/albums":
+                return (response, Data(#"{"items":[{"id":"al1","name":"Album One"}],"next":null}"#.utf8))
+            default:
+                return (response, Data(#"{"items":[],"next":null}"#.utf8))
+            }
+        }
+        PopoverMockURLProtocol.hold(path: "/v1/artists/ar1/albums", until: gate)
+        let (vc, session) = makeController()
+        defer {
+            gate.signal()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugEnterArtist(SpotifyArtist(id: "ar1", uri: "spotify:artist:ar1", name: "Daft Punk", images: nil))
+        try await waitUntil {
+            PopoverMockURLProtocol.requests.contains { $0.url?.path == "/v1/artists/ar1/albums" }
+        }
+        // Triggering row layout / pagination while initial artist load is in flight
+        // must not fire a duplicate offset=0 albums fetch.
+        vc.debugLoadMoreForCurrentViewIfNeeded(row: 0)
+        gate.signal()
+
+        try await waitUntil { vc.debugRowCount == 3 }
+        let albumRequests = PopoverMockURLProtocol.requests.filter { $0.url?.path == "/v1/artists/ar1/albums" }
+        #expect(albumRequests.count == 1)
+        #expect(vc.debugRowAlbumIDs() == ["al1"])
+    }
+
     @Test func albumSubtitleUsesArtistNameForSearchResultsInsideArtistDetail() async throws {
         let artistAlbum = #"{"items":[{"id":"al1","name":"Discovery","release_date":"2001-03-12","album_type":"album","artists":[{"name":"Daft Punk"}]}],"next":null}"#
         let searchBody = #"{"albums":{"items":[{"id":"s1","name":"Search Album","release_date":"2020-05-01","album_type":"album","artists":[{"name":"Another Artist"}]}]}}"#

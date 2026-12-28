@@ -2754,6 +2754,8 @@ final class PopoverViewController: NSViewController {
 
     private func loadMoreArtistAlbums() {
         guard var detail = artistDetail,
+              detail.loaded,
+              !detail.loading,
               !detail.loadingMoreAlbums,
               let offset = detail.albumsNextOffset else { return }
         detail.loadingMoreAlbums = true

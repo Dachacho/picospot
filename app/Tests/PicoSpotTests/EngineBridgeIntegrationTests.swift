@@ -358,6 +358,8 @@ import Testing
         let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
         let binURL = root.appendingPathComponent("soloist")
         let acceptedMarker = root.appendingPathComponent("accepted.txt")
+        let handshakeGate = root.appendingPathComponent("handshake_go.txt")
+        let closeGate = root.appendingPathComponent("close_first.txt")
         try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
@@ -419,14 +421,17 @@ import Testing
                 f"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {accept}\\r\\n\\r\\n".encode()
             )
 
-        # First connection: delay the HTTP 101 handshake so the test can verify
-        # EngineBridge does not report connected before the socket is actually open.
+        # First connection: hold the HTTP 101 handshake until the test verifies
+        # EngineBridge does not report connected before the socket is actually open,
+        # and hold closing until the test confirms the first connection is active.
         try:
             conn, _ = srv.accept()
             accept = read_request(conn)
             with open(\(Self.pyString(acceptedMarker.path)), "w") as f:
                 f.write("accepted")
-            time.sleep(0.2)
+            deadline = time.monotonic() + 8.0
+            while running and time.monotonic() < deadline and not os.path.exists(\(Self.pyString(handshakeGate.path))):
+                time.sleep(0.01)
             complete_handshake(conn, accept)
             send_text(conn, {"type": "auth_state", "logged_in": True})
             send_text(conn, {
@@ -435,7 +440,9 @@ import Testing
                 "position": {"position_ms": 1000},
                 "item": {"uri": "spotify:track:first", "duration_ms": 111000}
             })
-            time.sleep(0.15)
+            deadline = time.monotonic() + 8.0
+            while running and time.monotonic() < deadline and not os.path.exists(\(Self.pyString(closeGate.path))):
+                time.sleep(0.01)
             conn.close()
         except Exception:
             pass
@@ -491,6 +498,7 @@ import Testing
         // The server accepted TCP and read the upgrade request but has not sent
         // HTTP 101 yet; EngineBridge must still report disconnected.
         #expect(!bridge.isConnected)
+        try "go".write(to: handshakeGate, atomically: true, encoding: .utf8)
 
         let sawFirst = await waitUntil(timeout: 10) {
             events.contains(.playbackState(.playing, positionMs: 1000, durationMs: 111_000))
@@ -498,6 +506,7 @@ import Testing
         #expect(sawFirst)
         #expect(bridge.isConnected)
         #expect(events.contains(.connectionChanged(.connected, deviceID: "reconnect-device")))
+        try "close".write(to: closeGate, atomically: true, encoding: .utf8)
 
         let sawReconnect = await waitUntil(timeout: 10) {
             events.contains(.playbackState(.playing, positionMs: 2000, durationMs: 222_000))
