@@ -130,7 +130,7 @@ final class PopoverViewController: NSViewController {
     private var snapshot: [SpotifyTrack]?
     private var snapshotTask: Task<Void, Never>?
     private var homeRows: [Row]?
-    private var homeTracks: [SpotifyTrack] = []
+    private var homeHistory: [SpotifyPlayHistoryItem]?
     private var homeTask: Task<Void, Never>?
     private var dismissTask: Task<Void, Never>?
     private var likedRevision = 0
@@ -149,6 +149,7 @@ final class PopoverViewController: NSViewController {
     private let artworkCache: ArtworkCache
     private let actions: PopoverActions
     private let recentSearchesStore: RecentSearchesStore
+    private let recentPlaylistsStore: RecentPlaylistsStore
     private let searchDebounceInterval: Duration
     private let progressTimerInterval: TimeInterval
     private let onboardingVC = OnboardingViewController()
@@ -275,6 +276,7 @@ final class PopoverViewController: NSViewController {
         artworkCache: ArtworkCache,
         actions: PopoverActions,
         recentSearchesStore: RecentSearchesStore = RecentSearchesStore(),
+        recentPlaylistsStore: RecentPlaylistsStore = RecentPlaylistsStore(),
         searchDebounceInterval: Duration = .milliseconds(250),
         progressTimerInterval: TimeInterval = 1.0
     ) {
@@ -282,6 +284,7 @@ final class PopoverViewController: NSViewController {
         self.artworkCache = artworkCache
         self.actions = actions
         self.recentSearchesStore = recentSearchesStore
+        self.recentPlaylistsStore = recentPlaylistsStore
         self.searchDebounceInterval = searchDebounceInterval
         self.progressTimerInterval = progressTimerInterval
         super.init(nibName: nil, bundle: nil)
@@ -1112,7 +1115,7 @@ final class PopoverViewController: NSViewController {
         homeTask?.cancel()
         homeTask = nil
         homeRows = nil
-        homeTracks = []
+        homeHistory = nil
     }
 
     private func clearAlbum() {
@@ -1275,6 +1278,7 @@ final class PopoverViewController: NSViewController {
         knownSavedAlbumURIs.removeAll()
         knownUnsavedAlbumURIs.removeAll()
         recentSearchesStore.removeAll()
+        recentPlaylistsStore.removeAll()
         updateSearchControlsVisibility()
     }
 
@@ -1612,6 +1616,48 @@ final class PopoverViewController: NSViewController {
         return built
     }
 
+    private static let iso8601WithFractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    private static let iso8601Basic: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    private static func parseISO8601Date(_ raw: String?) -> Date? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return iso8601WithFractional.date(from: raw) ?? iso8601Basic.date(from: raw)
+    }
+
+    private static func playlistID(fromURI uri: String) -> String? {
+        let prefix = "spotify:playlist:"
+        guard uri.hasPrefix(prefix) else { return nil }
+        let suffix = uri.dropFirst(prefix.count)
+        return suffix.isEmpty ? nil : String(suffix)
+    }
+
+    private func recordRecentPlaylist(_ playlist: SpotifyPlaylist) {
+        recentPlaylistsStore.record(playlist, at: nowDate())
+        if let history = homeHistory {
+            homeRows = Self.buildHomeFeed(
+                from: history,
+                playlists: playlists,
+                recentPlaylists: recentPlaylistsStore.entries
+            )
+        }
+    }
+
+    private func playPlaylist(_ playlist: SpotifyPlaylist) {
+        recordRecentPlaylist(playlist)
+        actions.onPlayContext(playlist.spotifyURI)
+    }
+
     private func loadHome() {
         let epoch = dataEpoch
         homeTask = Task { [weak self] in
@@ -1619,11 +1665,18 @@ final class PopoverViewController: NSViewController {
             do {
                 let history = try await self.api.recentlyPlayed(limit: 50, before: nil)
                 guard !Task.isCancelled else { return }
-                let hasPlaylistContext = history.itemList.contains {
-                    $0.context?.type == "playlist" && !($0.context?.uri?.isEmpty ?? true)
+                let localURIs = Set(self.recentPlaylistsStore.entries.map { $0.playlist.spotifyURI })
+                let localIDs = Set(self.recentPlaylistsStore.entries.map { $0.playlist.id })
+                let hasUnresolvedPlaylistContext = history.itemList.contains { item in
+                    guard item.context?.type == "playlist",
+                          let uri = item.context?.uri,
+                          !uri.isEmpty else { return false }
+                    if localURIs.contains(uri) { return false }
+                    if let id = Self.playlistID(fromURI: uri), localIDs.contains(id) { return false }
+                    return true
                 }
                 let availablePlaylists: [SpotifyPlaylist]
-                if hasPlaylistContext {
+                if hasUnresolvedPlaylistContext {
                     if self.playlistsLoaded {
                         availablePlaylists = self.playlists
                     } else if let page = try? await self.api.playlists(offset: 0) {
@@ -1636,6 +1689,8 @@ final class PopoverViewController: NSViewController {
                     } else {
                         availablePlaylists = []
                     }
+                } else if self.playlistsLoaded {
+                    availablePlaylists = self.playlists
                 } else {
                     availablePlaylists = []
                 }
@@ -1644,9 +1699,12 @@ final class PopoverViewController: NSViewController {
                 guard self.playlistDetail == nil, self.libraryDestination == .home,
                       !self.isSearching, !self.isShowingRecentSearches,
                       self.albumDetail == nil, self.artistDetail == nil else { return }
-                let feed = Self.buildHomeFeed(from: history.itemList, playlists: availablePlaylists)
-                self.homeRows = feed.rows
-                self.homeTracks = feed.tracks
+                self.homeHistory = history.itemList
+                self.homeRows = Self.buildHomeFeed(
+                    from: history.itemList,
+                    playlists: availablePlaylists,
+                    recentPlaylists: self.recentPlaylistsStore.entries
+                )
                 self.showError("")
                 self.refreshCurrentView()
             } catch is CancellationError {
@@ -1659,7 +1717,17 @@ final class PopoverViewController: NSViewController {
                 guard self.playlistDetail == nil, self.libraryDestination == .home,
                       !self.isSearching, !self.isShowingRecentSearches,
                       self.albumDetail == nil, self.artistDetail == nil else { return }
-                self.updateStatusLabel()
+                if !self.recentPlaylistsStore.entries.isEmpty {
+                    self.homeHistory = []
+                    self.homeRows = Self.buildHomeFeed(
+                        from: [],
+                        playlists: self.playlists,
+                        recentPlaylists: self.recentPlaylistsStore.entries
+                    )
+                    self.refreshCurrentView()
+                } else {
+                    self.updateStatusLabel()
+                }
                 let retry: () -> Void = { [weak self] in self?.switchLibrary(to: .home) }
                 if case SpotifyAPIError.httpError(403, _) = error {
                     self.showInfo("Sign in again to allow access to Home.", actionTitle: "Retry", action: retry)
@@ -1674,50 +1742,106 @@ final class PopoverViewController: NSViewController {
     private static func buildHomeFeed(
         from history: [SpotifyPlayHistoryItem],
         playlists: [SpotifyPlaylist],
-        maxJumpBackIn: Int = 4,
-        maxRecentTracks: Int = 20
-    ) -> (rows: [Row], tracks: [SpotifyTrack]) {
-        var jumpBackIn: [Row] = [.likedSongs]
-        let playlistsByURI = Dictionary(
+        recentPlaylists: [RecentPlaylistEntry],
+        maxRecentPlaylists: Int = 6,
+        maxRecentAlbums: Int = 6
+    ) -> [Row] {
+        let libraryByURI = Dictionary(
             playlists.map { ($0.spotifyURI, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        var seenCollections = Set<String>()
-        var seenTrackURIs = Set<String>()
-        var recentTracks: [SpotifyTrack] = []
+        let libraryByID = Dictionary(
+            playlists.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        struct PlaylistCandidate {
+            var playlist: SpotifyPlaylist
+            var timestamp: Date?
+            let order: Int
+        }
+
+        var candidates: [PlaylistCandidate] = []
+        var indexByURI: [String: Int] = [:]
+        var indexByID: [String: Int] = [:]
+
+        for entry in recentPlaylists {
+            let resolved = libraryByURI[entry.playlist.spotifyURI]
+                ?? libraryByID[entry.playlist.id]
+                ?? entry.playlist
+            if let idx = indexByURI[resolved.spotifyURI] ?? indexByID[resolved.id] {
+                if let existing = candidates[idx].timestamp {
+                    candidates[idx].timestamp = max(existing, entry.lastUsedAt)
+                } else {
+                    candidates[idx].timestamp = entry.lastUsedAt
+                }
+            } else {
+                let idx = candidates.count
+                candidates.append(PlaylistCandidate(playlist: resolved, timestamp: entry.lastUsedAt, order: idx))
+                indexByURI[resolved.spotifyURI] = idx
+                indexByID[resolved.id] = idx
+            }
+        }
 
         for item in history {
-            if jumpBackIn.count < 1 + maxJumpBackIn {
-                if item.context?.type == "playlist",
-                   let uri = item.context?.uri,
-                   let playlist = playlistsByURI[uri] {
-                    if seenCollections.insert(uri).inserted {
-                        jumpBackIn.append(.playlist(playlist))
-                    }
-                } else if let album = item.track?.album,
-                          hasIdentity(id: album.id, uri: album.spotifyURI),
-                          !album.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let key = album.spotifyURI ?? album.id ?? album.name
-                    if seenCollections.insert(key).inserted {
-                        jumpBackIn.append(.album(album))
+            guard item.context?.type == "playlist",
+                  let uri = item.context?.uri,
+                  !uri.isEmpty else { continue }
+            let extractedID = playlistID(fromURI: uri)
+            let playedAt = parseISO8601Date(item.playedAt)
+            if let idx = indexByURI[uri] ?? extractedID.flatMap({ indexByID[$0] }) {
+                if let playedAt {
+                    if let existing = candidates[idx].timestamp {
+                        candidates[idx].timestamp = max(existing, playedAt)
+                    } else {
+                        candidates[idx].timestamp = playedAt
                     }
                 }
-            }
-
-            if recentTracks.count < maxRecentTracks,
-               let track = item.track,
-               !track.uri.isEmpty,
-               seenTrackURIs.insert(track.uri).inserted {
-                recentTracks.append(track)
+            } else if let resolved = libraryByURI[uri] ?? extractedID.flatMap({ libraryByID[$0] }) {
+                let idx = candidates.count
+                candidates.append(PlaylistCandidate(playlist: resolved, timestamp: playedAt, order: idx))
+                indexByURI[resolved.spotifyURI] = idx
+                indexByID[resolved.id] = idx
             }
         }
 
-        var built: [Row] = [.header("Jump Back In")] + jumpBackIn
-        if !recentTracks.isEmpty {
-            built.append(.header("Recently Played"))
-            built.append(contentsOf: recentTracks.map { .track($0, contextURI: nil) })
+        candidates.sort { lhs, rhs in
+            switch (lhs.timestamp, rhs.timestamp) {
+            case let (l?, r?):
+                if l != r { return l > r }
+                return lhs.order < rhs.order
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.order < rhs.order
+            }
         }
-        return (built, recentTracks)
+
+        let mergedPlaylists = candidates.prefix(maxRecentPlaylists).map(\.playlist)
+
+        var seenAlbums = Set<String>()
+        var recentAlbums: [SpotifyAlbum] = []
+        for item in history {
+            guard recentAlbums.count < maxRecentAlbums else { break }
+            if item.context?.type == "playlist" { continue }
+            guard let album = item.track?.album,
+                  hasIdentity(id: album.id, uri: album.spotifyURI),
+                  !album.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let key = album.spotifyURI ?? album.id ?? album.name
+            if seenAlbums.insert(key).inserted {
+                recentAlbums.append(album)
+            }
+        }
+
+        var built: [Row] = [.header("Jump Back In"), .likedSongs]
+        built.append(contentsOf: mergedPlaylists.map { .playlist($0) })
+        if !recentAlbums.isEmpty {
+            built.append(.header("Recent Albums"))
+            built.append(contentsOf: recentAlbums.map { .album($0) })
+        }
+        return built
     }
 
     private func loadSnapshot() {
@@ -3005,6 +3129,9 @@ final class PopoverViewController: NSViewController {
             self?.revertOptimisticPlaybackState()
         }
         if let contextURI {
+            if let detail = playlistDetail, detail.playlist.spotifyURI == contextURI {
+                recordRecentPlaylist(detail.playlist)
+            }
             actions.onPlayTrack(track, contextURI, nil, nil, onFailure)
             return
         }
@@ -3033,13 +3160,11 @@ final class PopoverViewController: NSViewController {
             tracks = detail.tracks
         } else {
             switch libraryDestination {
-            case .home:
-                tracks = homeTracks
             case .liked:
                 tracks = likedTracks
             case .queue, .recentlyPlayed:
                 tracks = snapshot ?? []
-            case .playlists, .albums:
+            case .home, .playlists, .albums:
                 tracks = []
             }
         }
@@ -3297,6 +3422,7 @@ final class PopoverViewController: NSViewController {
     var debugIsFilterBarVisible: Bool { !searchFilterBar.isHidden }
     var debugIsShowingRecentSearches: Bool { isShowingRecentSearches }
     var debugRecentSearchCount: Int { recentSearchesStore.items.count }
+    var debugRecentPlaylistCount: Int { recentPlaylistsStore.entries.count }
     func debugSelectSearchFilter(_ filter: SearchFilter) { selectSearchFilter(filter) }
     func debugToggleRecentSearches() { toggleRecentSearchesPressed() }
 
@@ -3350,6 +3476,13 @@ final class PopoverViewController: NSViewController {
     func debugRowAlbumIDs() -> [String] {
         rows.compactMap { row in
             if case .album(let album) = row { return album.id ?? album.albumIDFromURI }
+            return nil
+        }
+    }
+
+    func debugRowPlaylistIDs() -> [String] {
+        rows.compactMap { row in
+            if case .playlist(let playlist) = row { return playlist.id }
             return nil
         }
     }
@@ -3638,7 +3771,7 @@ extension PopoverViewController: NSMenuDelegate {
             url = album.spotifyWebURL
         case .playlist(let playlist):
             add("Open Playlist") { $0.enterPlaylist(playlist) }
-            add("Play Playlist") { $0.actions.onPlayContext(playlist.spotifyURI) }
+            add("Play Playlist") { $0.playPlaylist(playlist) }
             url = playlist.spotifyWebURL
         case .artist(let artist):
             add("View Artist") { $0.enterArtist(artist) }
@@ -3858,7 +3991,7 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
                 cache: artworkCache,
                 onPlay: { [weak self] in
                     self?.recordRecentSearch(.playlist(playlist))
-                    self?.actions.onPlayContext(playlist.spotifyURI)
+                    self?.playPlaylist(playlist)
                 }
             )
         }
@@ -3913,7 +4046,7 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
 
     private func makePlaylistRowView(playlist: SpotifyPlaylist, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
         let hover = TrackRowView.HoverActions(
-            onQuickPlay: { [weak self] in self?.actions.onPlayContext(playlist.spotifyURI) },
+            onQuickPlay: { [weak self] in self?.playPlaylist(playlist) },
             onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
         )
         return makeRowView(

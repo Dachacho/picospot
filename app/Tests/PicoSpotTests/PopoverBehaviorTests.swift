@@ -117,6 +117,7 @@ final class PopoverTestCounter: @unchecked Sendable {
 @Suite(.serialized) @MainActor struct PopoverBehaviorTests {
     func makeController(
         configure: (inout PopoverActions) -> Void = { _ in },
+        recentPlaylistsStore: RecentPlaylistsStore = RecentPlaylistsStore(fileURL: nil),
         onToggleLike: @escaping () -> Void = {},
         onRequestClose: @escaping () -> Void = {}
     ) -> (PopoverViewController, URLSession) {
@@ -151,6 +152,7 @@ final class PopoverTestCounter: @unchecked Sendable {
             artworkCache: cache,
             actions: actions,
             recentSearchesStore: RecentSearchesStore(fileURL: nil),
+            recentPlaylistsStore: recentPlaylistsStore,
             searchDebounceInterval: .zero,
             progressTimerInterval: 0.02
         )

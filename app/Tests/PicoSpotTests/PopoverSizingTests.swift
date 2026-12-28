@@ -29,7 +29,8 @@ import Testing
             api: api,
             artworkCache: ArtworkCache(),
             actions: actions,
-            recentSearchesStore: RecentSearchesStore(fileURL: nil)
+            recentSearchesStore: RecentSearchesStore(fileURL: nil),
+            recentPlaylistsStore: RecentPlaylistsStore(fileURL: nil)
         )
         controller.loadViewIfNeeded()
         return controller

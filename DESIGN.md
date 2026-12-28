@@ -57,7 +57,7 @@ The surface uses AppKit popover material with a fine inner edge. Reduce Transpar
 
 Setup keeps the redirect URI selectable and provides a copy button. The Client ID is required to sign in. A masked Soloist API key can be supplied later to enable playback. Keep the error area above the sign-in button so validation never moves the form.
 
-The library opens to Home on first use (Jump Back In and Recently Played). Playlists, Liked Songs, Liked Albums, Up Next and Recently Played share the same row layout. Search waits 250 ms, requests a limit of 10, and groups results under Top Result, Songs, Artists, Albums and Playlists. Empty groups disappear. Clearing search restores the previous library location.
+The library opens to Home on first use (Jump Back In with Liked Songs and recently played playlists, followed by Recent Albums). Playlists, Liked Songs, Liked Albums, Up Next and Recently Played share the same row layout. Search waits 250 ms, requests a limit of 10, and groups results under Top Result, Songs, Artists, Albums and Playlists. Empty groups disappear. Clearing search restores the previous library location.
 
 Actions controls the current track and player. It includes like or unlike, shuffle, repeat, volume and mute, device selection, and the app menu. The speaker in the footer opens the device menu on demand. Right-click a result for actions specific to that item.
 
