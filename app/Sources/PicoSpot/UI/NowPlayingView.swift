@@ -48,6 +48,7 @@ final class NowPlayingView: NSView {
     private let repeatButton = QuietSymbolButton()
     private let bufferingSpinner = NSProgressIndicator()
     private var bufferingTask: Task<Void, Never>?
+    var bufferingSpinnerDelay: Duration = .milliseconds(250)
     private var isBufferingSpinnerVisible = false
     private var isMuted = false
     private var activeDeviceName: String?
@@ -384,10 +385,11 @@ final class NowPlayingView: NSView {
         playPauseButton.alphaValue = (state == .loading ? 0.55 : 1.0)
         playPauseButton.toolTip = (state == .loading ? "Buffering…" : "Play / Pause")
         if state == .loading {
-            // One-shot delay: only show the spinner if buffering lasts longer than 250 ms.
+            // One-shot delay: only show the spinner if buffering lasts longer than bufferingSpinnerDelay.
+            let delay = bufferingSpinnerDelay
             bufferingTask = Task { [weak self] in
                 do {
-                    try await Task.sleep(for: .milliseconds(250))
+                    try await Task.sleep(for: delay)
                 } catch {
                     return
                 }

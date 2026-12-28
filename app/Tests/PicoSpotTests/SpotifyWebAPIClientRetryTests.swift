@@ -730,4 +730,35 @@ private func makeMockSession() -> URLSession {
             Issue.record("Unexpected error: \(error)")
         }
     }
+
+    @Test func cancelledTaskThrowsBeforeTouchingURLSession() async throws {
+        let tokenRequests = TokenCounter()
+        let tokens = makeTokenProvider(
+            validToken: {
+                tokenRequests.increment()
+                return "token"
+            },
+            forceRefresh: { "token" }
+        )
+        let session = makeMockSession()
+        // Invalidate immediately: if execute() forgets Task.checkCancellation(),
+        // URLSession.data(for:) throws an uncaught NSGenericException.
+        session.invalidateAndCancel()
+        let client = SpotifyWebAPIClient(tokens: tokens, session: session)
+
+        let task = Task<Bool, Never> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            do {
+                _ = try await client.albumTracks(albumID: "alb1", offset: 0)
+                return false
+            } catch is CancellationError {
+                return true
+            } catch {
+                return false
+            }
+        }
+        let threwCancellation = await task.value
+        #expect(threwCancellation)
+        #expect(tokenRequests.count == 0)
+    }
 }

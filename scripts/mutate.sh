@@ -46,7 +46,7 @@ MUTANTS = [
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         'case "options_changed":',
         'case "options_changed" where !__isMutant(1):',
-        "EngineBridgeLifecycleTests|EngineBridgeIntegrationTests",
+        "EngineBridgeLifecycleTests",
     ),
     (
         2,
@@ -54,7 +54,7 @@ MUTANTS = [
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         'let posMs = uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"])',
         'let posMs: UInt32? = __isMutant(2) ? (uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]) ?? 0) : (uint32Value(posDict?["position_ms"]) ?? uint32Value(json["position_ms"]))',
-        "EngineBridgeLifecycleTests|EngineBridgeIntegrationTests",
+        "EngineBridgeLifecycleTests",
     ),
     (
         3,
@@ -78,7 +78,7 @@ MUTANTS = [
         "Sources/PicoSpot/Engine/EngineBridge.swift",
         "if deviceID == nil || deviceID?.isEmpty == true {",
         "if !__isMutant(5) && (deviceID == nil || deviceID?.isEmpty == true) {",
-        "EngineBridgeIntegrationTests",
+        "EngineBridgeIntegrationTests/fullProcessAndWebSocketLifecycleIntegration",
     ),
     (
         6,
@@ -495,18 +495,27 @@ if not skip_baseline:
         make_test_cmd(),
         cwd=schemata_dir,
         env=base_env,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     if base_res.returncode != 0:
-        print(f"[ERROR] Schemata baseline failed (PICOSPOT_MUTANT unset):\n{base_res.stderr}", file=sys.stderr)
+        out = (base_res.stdout or "") + (base_res.stderr or "")
+        print(f"[ERROR] Schemata baseline failed (PICOSPOT_MUTANT unset):\n{out}", file=sys.stderr)
         sys.exit(1)
     t_base = time.monotonic() - t_base0
+    summary = next(
+        (line.strip() for line in (base_res.stderr + "\n" + base_res.stdout).splitlines() if "Test run with" in line),
+        None,
+    )
+    if summary:
+        print(f"Baseline: {summary}")
+    else:
+        print(f"Baseline passed in {t_base:.1f}s")
 else:
     t_base = 0.0
 
-# 6. Execute all 27 mutants in parallel with --skip-build / direct test runner.
+# 6. Execute all mutants in parallel with --skip-build / direct test runner.
 cpu_count = os.cpu_count() or 2
 num_workers = int(os.environ.get("MUTATE_WORKERS", str(max(1, min(cpu_count, 8)))))
 
@@ -516,7 +525,7 @@ def run_mutant(mutant):
     env = base_env.copy()
     env["PICOSPOT_MUTANT"] = str(mid)
     expects_timeout = mid in EXPECT_TIMEOUT_MUTANT_IDS or "Retry-After" in name
-    timeout_s = 3 if ("Retry-After" in name or expects_timeout) else 15
+    timeout_s = 1.5 if ("Retry-After" in name or expects_timeout) else 15
     try:
         res = subprocess.run(
             make_test_cmd(test_filter),
@@ -546,9 +555,18 @@ def run_mutant(mutant):
         return (mid, name, "TIMEOUT", False)
 
 
+# Schedule heavier integration/timeout mutants first to minimize parallel tail latency.
+scheduled_mutants = sorted(
+    MUTANTS,
+    key=lambda m: (
+        0 if (m[0] in EXPECT_TIMEOUT_MUTANT_IDS or "IntegrationTests" in m[5]) else 1,
+        m[0],
+    ),
+)
+
 t_run0 = time.monotonic()
 with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as pool:
-    results = list(pool.map(run_mutant, MUTANTS))
+    results = list(pool.map(run_mutant, scheduled_mutants))
 t_run = time.monotonic() - t_run0
 
 results.sort(key=lambda r: r[0])

@@ -18,20 +18,16 @@ jobs:
       - name: Swift version
         run: swift --version
 
-      - name: Cache SwiftPM debug & mutation builds
+      - name: Cache SwiftPM mutation/test build
         uses: actions/cache@v4
         with:
-          path: app/.build
-          key: swift-debug-${{ runner.os }}-${{ hashFiles('app/Package.swift', 'app/Sources/**/*.swift', 'app/Tests/**/*.swift') }}
+          path: app/.build/mutate-schemata
+          key: swift-schemata-${{ runner.os }}-${{ hashFiles('app/Package.swift', 'app/Sources/**/*.swift', 'app/Tests/**/*.swift', 'scripts/mutate.sh') }}
           restore-keys: |
-            swift-debug-${{ runner.os }}-
+            swift-schemata-${{ runner.os }}-
 
-      - name: Run unit & integration tests
-        working-directory: app
-        run: swift test
-
-      - name: Run mutation tests
-        run: ./scripts/mutate.sh
+      - name: Run full test & mutation gate
+        run: ./scripts/check.sh
 
   build-release:
     name: Release Build & Size Budget (macOS)
@@ -50,11 +46,4 @@ jobs:
             swift-release-${{ runner.os }}-
 
       - name: Build release .app & check 18 MB budget
-        run: |
-          ./scripts/build.sh release
-          SIZE_KB=$(du -sk dist/PicoSpot.app | awk '{print $1}')
-          echo "Release bundle size: ${SIZE_KB} KB"
-          if (( SIZE_KB > 18432 )); then
-            echo "::error::dist/PicoSpot.app exceeds 18 MB budget (${SIZE_KB} KB)"
-            exit 1
-          fi
+        run: ./scripts/check.sh --release-only

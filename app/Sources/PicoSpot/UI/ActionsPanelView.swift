@@ -169,6 +169,9 @@ final class ActionsPanelView: NSView {
         needsDisplay = true
     }
 
+    var showAnimationDuration: TimeInterval = 0.16
+    var hideAnimationDuration: TimeInterval = 0.11
+
     /// Restrained fade + lift transition (skipped when Reduce Motion is enabled).
     func setPanelVisible(_ visible: Bool) {
         panelVisibilityToken += 1
@@ -181,19 +184,21 @@ final class ActionsPanelView: NSView {
             return
         }
         if visible {
+            let duration = showAnimationDuration
             isHidden = false
             alphaValue = 0
-            animateLift(from: 6, to: 0, duration: 0.16, timing: .easeOut)
+            animateLift(from: 6, to: 0, duration: duration, timing: .easeOut)
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.16
+                context.duration = duration
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 self.animator().alphaValue = 1
             }
         } else {
             guard !isHidden else { return }
-            animateLift(from: 0, to: -4, duration: 0.11, timing: .easeIn)
+            let duration = hideAnimationDuration
+            animateLift(from: 0, to: -4, duration: duration, timing: .easeIn)
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.11
+                context.duration = duration
                 context.timingFunction = CAMediaTimingFunction(name: .easeIn)
                 self.animator().alphaValue = 0
             }, completionHandler: { [weak self] in

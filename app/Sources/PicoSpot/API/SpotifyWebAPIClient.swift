@@ -597,6 +597,7 @@ final class SpotifyWebAPIClient: Sendable {
     }
 
     private func execute(_ baseRequest: URLRequest) async throws -> Data {
+        try Task.checkCancellation()
         // Fail fast while a Retry-After window is active so concurrent
         // or subsequent requests do not hammer Spotify.
         if currentRateLimitRemaining() > 0 {
@@ -607,6 +608,7 @@ final class SpotifyWebAPIClient: Sendable {
         var rateLimitAttempts = 0
 
         while true {
+            try Task.checkCancellation()
             if currentRateLimitRemaining() > 0 {
                 throw SpotifyAPIError.rateLimited
             }
@@ -616,6 +618,7 @@ final class SpotifyWebAPIClient: Sendable {
             let data: Data
             let response: URLResponse
             do {
+                try Task.checkCancellation()
                 (data, response) = try await session.data(for: request)
             } catch {
                 throw error

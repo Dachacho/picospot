@@ -25,12 +25,14 @@ Every bug fix or feature must ship with an automated regression test at the chea
 
 ## Commands
 ```bash
-(cd app && swift test)          # Unit + integration tests (real process/WS & 0600 store)
-./scripts/mutate.sh             # Mutation tests (isolated temp copy, target 100%)
+./scripts/check.sh              # Default finish gate: 1 build + full test suite + 100% mutation score
+./scripts/check.sh --release    # Above + release .app build & <= 18 MB bundle check (for PRs/merges)
+(cd app && swift test --filter <Name>) # Fast targeted test run while iterating
 ./scripts/e2e.sh                # Live E2E against real Spotify account & running Soloist
 ./scripts/build.sh release      # Build & sign dist/PicoSpot.app
-./scripts/bench.sh              # Measure physical footprint, RSS, CPU, and bundle size
+./scripts/bench.sh              # Measure physical footprint, RSS, CPU (60s sample), and bundle size
 ```
+Prefer `./scripts/check.sh` over running `swift test` and `./scripts/mutate.sh` separately — `mutate.sh` already runs the full unfiltered test suite as its unmutated baseline, so running both compiles and executes the suite twice.
 
 ## Performance Budgets (`SPEC.md §6`)
 - Release `.app` bundle: **≤ 18 MB**

@@ -242,29 +242,16 @@ import Testing
         let root = fm.temporaryDirectory.appendingPathComponent("picospot-orphan-\(UUID().uuidString)", isDirectory: true)
         let dataDir = root.appendingPathComponent("data", isDirectory: true)
         let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
-        // Build a private per-test ad-hoc signed Mach-O executable literally named
+        // Cache an immutable ad-hoc signed Mach-O executable literally named
         // `soloist` so Darwin `proc_pidpath` resolves its lastPathComponent as
-        // "soloist" without sharing a mutable cache path across parallel runs.
-        let orphanBinDir = root.appendingPathComponent("orphan-bin", isDirectory: true)
-        let orphanBinary = orphanBinDir.appendingPathComponent("soloist")
+        // "soloist" without invoking `/usr/bin/cc` on every test run. Compiling
+        // to a per-process temp path and atomically renaming makes concurrent
+        // runs safe.
+        let orphanBinary = try Self.cachedOrphanSoloistBinary(fileManager: fm)
         let dummyLauncher = root.appendingPathComponent("dummy_soloist")
         try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: orphanBinDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
-
-        let orphanSource = root.appendingPathComponent("soloist.c")
-        try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(
-            to: orphanSource,
-            atomically: true,
-            encoding: .utf8
-        )
-        let cc = Process()
-        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
-        cc.arguments = [orphanSource.path, "-o", orphanBinary.path]
-        try cc.run()
-        cc.waitUntilExit()
-        #expect(cc.terminationStatus == 0)
 
         let orphan = Process()
         orphan.executableURL = orphanBinary
@@ -302,8 +289,9 @@ import Testing
 
         bridge.start(apiKey: nil)
 
-        // Bounded check (do not hang 30s if cleanup is broken).
-        let terminated = await waitUntil(timeout: 5) { !orphan.isRunning }
+        // Bounded check (do not hang 30s if cleanup is broken; cleanup is
+        // synchronous before launch so healthy runs pass immediately).
+        let terminated = await waitUntil(timeout: 1.5) { !orphan.isRunning }
         // Orphaned `soloist` must have been terminated before launch.
         #expect(terminated)
     }
@@ -438,7 +426,7 @@ import Testing
             accept = read_request(conn)
             with open(\(Self.pyString(acceptedMarker.path)), "w") as f:
                 f.write("accepted")
-            time.sleep(0.6)
+            time.sleep(0.2)
             complete_handshake(conn, accept)
             send_text(conn, {"type": "auth_state", "logged_in": True})
             send_text(conn, {
@@ -447,7 +435,7 @@ import Testing
                 "position": {"position_ms": 1000},
                 "item": {"uri": "spotify:track:first", "duration_ms": 111000}
             })
-            time.sleep(0.5)
+            time.sleep(0.15)
             conn.close()
         except Exception:
             pass
@@ -557,7 +545,7 @@ import Testing
         #expect(events.contains(.connectionChanged(.disconnected, deviceID: nil)))
         #expect(!bridge.isConnected)
 
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(120))
         let timeoutOverwroteExit = events.contains { event in
             if case .error(let code, let message) = event {
                 return code == -1 && message.contains("Timed out waiting")
@@ -584,6 +572,36 @@ import Testing
             return nil
         }
         return json["command"] as? String
+    }
+
+    private static func cachedOrphanSoloistBinary(fileManager fm: FileManager) throws -> URL {
+        let cacheDir = fm.temporaryDirectory.appendingPathComponent("picospot-test-orphan-soloist-v1", isDirectory: true)
+        let cachedBinary = cacheDir.appendingPathComponent("soloist")
+        if fm.isExecutableFile(atPath: cachedBinary.path) {
+            return cachedBinary
+        }
+        try fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let unique = UUID().uuidString
+        let srcURL = cacheDir.appendingPathComponent("soloist-\(unique).c")
+        let tmpBinURL = cacheDir.appendingPathComponent("soloist-\(unique)")
+        defer {
+            try? fm.removeItem(at: srcURL)
+            try? fm.removeItem(at: tmpBinURL)
+        }
+        try "#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n".write(
+            to: srcURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = [srcURL.path, "-o", tmpBinURL.path]
+        try cc.run()
+        cc.waitUntilExit()
+        #expect(cc.terminationStatus == 0)
+        // Atomic replace ensures parallel workers never execute a half-written binary.
+        _ = rename(tmpBinURL.path, cachedBinary.path)
+        return cachedBinary
     }
 
     private static func pyString(_ value: String) -> String {

@@ -91,6 +91,7 @@ struct NowPlayingAndActionsTests {
 
     @Test func bufferingShowsDelayedSpinnerAndClearsOnStateChange() async throws {
         let view = makeNowPlaying()
+        view.bufferingSpinnerDelay = .milliseconds(40)
         view.setTrack(EngineTrack(
             uri: "spotify:track:b",
             title: "Track",
@@ -109,10 +110,10 @@ struct NowPlayingAndActionsTests {
         #expect(!view.debugIsBuffering)
         #expect(view.debugPlayPauseHasImage)
 
-        // After 250 ms of sustained buffering, hide the glyph and spin.
+        // After the buffering delay elapses, hide the glyph and spin.
         let deadline = Date().addingTimeInterval(2)
         while !view.debugIsBuffering, Date() < deadline {
-            try await Task.sleep(for: .milliseconds(20))
+            try await Task.sleep(for: .milliseconds(5))
         }
         #expect(view.debugIsBuffering)
         #expect(!view.debugBufferingSpinner.isHidden)
@@ -132,6 +133,7 @@ struct NowPlayingAndActionsTests {
 
     @Test func stateChangeAndCancelScrubbingCancelPendingBufferingDelay() async throws {
         let view = makeNowPlaying()
+        view.bufferingSpinnerDelay = .milliseconds(40)
         view.setTrack(EngineTrack(
             uri: "spotify:track:c",
             title: "Track",
@@ -142,17 +144,17 @@ struct NowPlayingAndActionsTests {
         ))
 
         view.setPlaybackState(.loading)
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(15))
         view.setPlaybackState(.paused)
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(60))
         #expect(!view.debugIsBuffering)
         #expect(view.debugBufferingSpinner.isHidden)
         #expect(view.debugPlayPauseHasImage)
 
         view.setPlaybackState(.loading)
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(15))
         view.cancelScrubbing()
-        try await Task.sleep(for: .milliseconds(300))
+        try await Task.sleep(for: .milliseconds(60))
         #expect(!view.debugIsBuffering)
         #expect(view.debugBufferingSpinner.isHidden)
         #expect(view.debugPlayPauseHasImage)
@@ -353,12 +355,17 @@ struct NowPlayingAndActionsTests {
 
     @Test func panelVisibilityTransitionKeepsDirectIsHiddenAssignmentWorking() async throws {
         let panel = ActionsPanelView(frame: NSRect(x: 0, y: 0, width: 340, height: 480))
+        panel.showAnimationDuration = 0.02
+        panel.hideAnimationDuration = 0.02
         panel.setPanelVisible(true)
         #expect(!panel.isHidden)
         #expect(panel.debugIsVisible)
 
         panel.setPanelVisible(false)
-        try await Task.sleep(for: .milliseconds(160))
+        let hideDeadline = Date().addingTimeInterval(2)
+        while !panel.isHidden, Date() < hideDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(panel.isHidden)
         #expect(!panel.debugIsVisible)
 
@@ -371,7 +378,7 @@ struct NowPlayingAndActionsTests {
         #expect(panel.alphaValue == 1)
 
         panel.setPanelVisible(true)
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(45))
         #expect(!panel.isHidden)
         #expect(panel.alphaValue == 1)
         panel.refreshAccessibilityDisplayOptions()
