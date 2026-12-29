@@ -38,10 +38,18 @@ Pure **AppKit (Swift 6)** frontend + headless **Spotify Soloist** audio engine d
 
 ## Install (`v0.0.1` Alpha)
 
-### 1. Download PicoSpot
+### 1. Install PicoSpot
+
+**Option A — Homebrew (recommended):**
+```bash
+brew install --cask --no-quarantine dachacho/tap/picospot
+open /Applications/PicoSpot.app
+```
+
+**Option B — Manual download:**  
 Download `PicoSpot-v0.0.1-macos-arm64.zip` from [GitHub Releases](https://github.com/Dachacho/picospot/releases), unzip it, and drag `PicoSpot.app` to `/Applications`.
 
-Because alpha releases are **ad-hoc signed** (not notarized with a paid Apple Developer account), clear macOS Gatekeeper quarantine once before first launch:
+Because alpha releases are **ad-hoc signed** (not notarized with a paid Apple Developer account), clear macOS Gatekeeper quarantine once before first launch if you installed manually:
 
 ```bash
 xattr -cr /Applications/PicoSpot.app
