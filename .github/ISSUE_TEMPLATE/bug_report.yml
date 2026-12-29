@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a bug or unexpected behavior in PicoSpot
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying PicoSpot! Before submitting, right-click the menu bar icon and click **Copy Diagnostics** to grab safe environment details (no tokens or keys are included).
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen instead.
+      placeholder: Describe what went wrong...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Press ⌘⇧Space
+        2. Search for ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (Right-click menu bar icon → Copy Diagnostics)
+      description: Contains version, macOS version, and connection state only — never tokens or API keys.
+      render: text
+      placeholder: |
+        PicoSpot 0.0.1
+        macOS ...
+        Signed in: true
+        Soloist binary found: true
+        Engine connected: true
+        Soloist logged in: true
+    validations:
+      required: false
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots / recordings (optional)
+      description: Drag and drop screenshots here if helpful.

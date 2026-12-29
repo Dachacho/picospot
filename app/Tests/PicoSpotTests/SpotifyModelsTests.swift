@@ -732,6 +732,74 @@ import Testing
         #expect(defaultInit.trackItems.isEmpty)
     }
 
+    @Test func searchBestMatchDecodesDocumentedItemsArrayFormatForAllFourTypes() throws {
+        let trackResponse = try SpotifyWebAPIClient.decode(
+            SpotifySearchResponse.self,
+            from: Data(#"{"best_match":{"items":[{"type":"track","id":"bt","uri":"spotify:track:bt","name":"Best Track","duration_ms":2345}],"total":1}}"#.utf8)
+        )
+        switch trackResponse.bestMatch {
+        case .track(let track):
+            #expect(track.id == "bt")
+            #expect(track.uri == "spotify:track:bt")
+            #expect(track.name == "Best Track")
+            #expect(track.durationMs == 2345)
+        default:
+            Issue.record("Expected track best_match from items array")
+        }
+
+        let artistResponse = try SpotifyWebAPIClient.decode(
+            SpotifySearchResponse.self,
+            from: Data(#"{"best_match":{"items":[{"type":"artist","id":"ba","name":"Best Artist"}],"total":1}}"#.utf8)
+        )
+        switch artistResponse.bestMatch {
+        case .artist(let artist):
+            #expect(artist.id == "ba")
+            #expect(artist.name == "Best Artist")
+        default:
+            Issue.record("Expected artist best_match from items array")
+        }
+
+        let albumResponse = try SpotifyWebAPIClient.decode(
+            SpotifySearchResponse.self,
+            from: Data(#"{"best_match":{"items":[{"type":"album","id":"bal","name":"Best Album","artists":[{"name":"Best Artist"}]}],"total":1}}"#.utf8)
+        )
+        switch albumResponse.bestMatch {
+        case .album(let album):
+            #expect(album.id == "bal")
+            #expect(album.name == "Best Album")
+            #expect(album.artistNames == "Best Artist")
+        default:
+            Issue.record("Expected album best_match from items array")
+        }
+
+        let playlistResponse = try SpotifyWebAPIClient.decode(
+            SpotifySearchResponse.self,
+            from: Data(#"{"best_match":{"items":[{"type":"playlist","id":"bp","name":"Best Playlist","items":{"total":7}}],"total":1}}"#.utf8)
+        )
+        switch playlistResponse.bestMatch {
+        case .playlist(let playlist):
+            #expect(playlist.id == "bp")
+            #expect(playlist.name == "Best Playlist")
+            #expect(playlist.tracks?.total == 7)
+        default:
+            Issue.record("Expected playlist best_match from items array")
+        }
+
+        let emptyItems = try SpotifyWebAPIClient.decode(
+            SpotifySearchResponse.self,
+            from: Data(#"{"tracks":{"items":[{"uri":"spotify:track:t1","name":"Fallback"}]},"best_match":{"items":[],"total":0}}"#.utf8)
+        )
+        #expect(emptyItems.bestMatch == nil)
+        #expect(emptyItems.trackItems.map(\.name) == ["Fallback"])
+
+        let unknownArrayItem = try SpotifyWebAPIClient.decode(
+            SpotifySearchResponse.self,
+            from: Data(#"{"tracks":{"items":[{"uri":"spotify:track:t1","name":"Still Ok"}]},"best_match":{"items":[{"type":"episode","id":"e1","name":"Ep"}]}}"#.utf8)
+        )
+        #expect(unknownArrayItem.bestMatch == nil)
+        #expect(unknownArrayItem.trackItems.map(\.name) == ["Still Ok"])
+    }
+
     @Test func searchURLBuilderEncodesLiteralPlusInQuery() throws {
         let url = try #require(SpotifyWebAPIClient.searchURL(query: "C++ AC+DC"))
         #expect(url.absoluteString.contains("q=C%2B%2B%20AC%2BDC"))

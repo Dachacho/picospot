@@ -217,6 +217,62 @@ extension PopoverBehaviorTests {
         #expect(vc.debugBannerText.isEmpty)
     }
 
+    @Test func staleSearchRowsBlockActivationUntilActiveQueryResolves() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        PopoverMockURLProtocol.reset { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/v1/search" {
+                let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "q" })?.value ?? ""
+                if query == "beta" {
+                    _ = gate.wait(timeout: .now() + 5)
+                    return (response, Data(#"{"best_match":{"items":[{"type":"track","id":"b1","uri":"spotify:track:b1","name":"Beta One","duration_ms":1000}]},"tracks":{"items":[{"id":"b1","uri":"spotify:track:b1","name":"Beta One","duration_ms":1000}]}}"#.utf8))
+                }
+                return (response, Data(#"{"tracks":{"items":[{"id":"a1","uri":"spotify:track:a1","name":"Alpha One","duration_ms":1000}]}}"#.utf8))
+            }
+            return (response, Data(#"{"items":[],"next":null}"#.utf8))
+        }
+        var playedURIs: [String] = []
+        let (vc, session) = makeController { actions in
+            actions.onPlayTrack = { track, _, _, _, _ in
+                playedURIs.append(track.uri)
+            }
+        }
+        defer {
+            gate.signal()
+            vc.handlePopoverClosed()
+            session.invalidateAndCancel()
+            PopoverMockURLProtocol.reset()
+        }
+
+        vc.debugSetSearchText("alpha")
+        try await waitUntil {
+            vc.debugIsSearching && vc.debugRowTrackURIs() == ["spotify:track:a1"]
+        }
+
+        // Typing "beta" keeps Alpha dimmed visually, but blocks Return, footer Play, TopResult play, and row menu.
+        vc.debugSetSearchText("beta")
+        #expect(vc.debugRowTrackURIs() == ["spotify:track:a1"])
+        #expect(vc.debugScrollViewAlpha == 0.55)
+        #expect(vc.hasStaleSearchRows)
+        #expect(vc.debugMenu(for: 1).items.isEmpty)
+
+        let returnEvent = try makeKeyEvent(keyCode: 36, characters: "\r")
+        _ = vc.debugHandleKeyDown(returnEvent)
+        vc.debugTopResultView(at: 1)?.debugClickPlay()
+        #expect(playedURIs.isEmpty)
+
+        // Once "beta" resolves, Return activates Beta One (and documented best_match.items[0] wins).
+        gate.signal()
+        try await waitUntil {
+            vc.debugRowTrackURIs() == ["spotify:track:b1"]
+        }
+        #expect(!vc.hasStaleSearchRows)
+        _ = vc.debugHandleKeyDown(returnEvent)
+        #expect(playedURIs == ["spotify:track:b1"])
+    }
+
     @Test func rightClickSelectsRowWithoutActivatingPlayback() async throws {
         let trackOne = #"{"id":"t1","uri":"spotify:track:t1","name":"One","duration_ms":1000}"#
         let trackTwo = #"{"id":"t2","uri":"spotify:track:t2","name":"Two","duration_ms":1000}"#

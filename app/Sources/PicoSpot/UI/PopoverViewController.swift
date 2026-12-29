@@ -1523,7 +1523,7 @@ final class PopoverViewController: NSViewController {
     }
 
     func playRow(_ row: Int) {
-        guard rows.indices.contains(row), let entry = Self.trackFromRow(rows[row]) else { return }
+        guard !hasStaleSearchRows, rows.indices.contains(row), let entry = Self.trackFromRow(rows[row]) else { return }
         let track = entry.track
         let contextURI = entry.contextURI
         if isSearching || isShowingRecentSearches {
@@ -1577,7 +1577,7 @@ final class PopoverViewController: NSViewController {
     }
 
     private func activateRow(_ row: Int) {
-        guard rows.indices.contains(row) else { return }
+        guard !hasStaleSearchRows, rows.indices.contains(row) else { return }
         switch rows[row] {
         case .header:
             break
@@ -1624,6 +1624,7 @@ final class PopoverViewController: NSViewController {
     }
 
     private func activateSelectedRow() {
+        guard !hasStaleSearchRows else { return }
         let row = tableView.selectedRow
         if isSelectableRow(row) {
             activateRow(row)
@@ -1634,6 +1635,7 @@ final class PopoverViewController: NSViewController {
     }
 
     @objc private func tableClicked() {
+        guard !hasStaleSearchRows else { return }
         let row = tableView.clickedRow
         guard row >= 0 else { return }
         if isSelectableRow(row) {

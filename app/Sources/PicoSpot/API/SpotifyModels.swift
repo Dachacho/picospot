@@ -466,6 +466,9 @@ struct Paging<T: Codable & Sendable>: Codable, Sendable {
 }
 
 /// The `best_match` object returned by Spotify search (`best_match=true`).
+///
+/// Decodes Spotify's documented `best_match.items[0]` array payload first and
+/// retains compatibility with the `{ "type": ..., "item": ... }` wrapper format.
 enum SpotifyBestMatch: Codable, Sendable, Equatable {
     case track(SpotifyTrack)
     case artist(SpotifyArtist)
@@ -473,12 +476,58 @@ enum SpotifyBestMatch: Codable, Sendable, Equatable {
     case playlist(SpotifyPlaylist)
 
     private enum CodingKeys: String, CodingKey {
+        case items
         case type
         case item
     }
 
+    private struct TypeProbe: Decodable {
+        let type: String
+    }
+
+    private struct TypedItem: Decodable {
+        let value: SpotifyBestMatch?
+
+        init(from decoder: Decoder) throws {
+            let single = try decoder.singleValueContainer()
+            if single.decodeNil() {
+                value = nil
+                return
+            }
+            let probe = try single.decode(TypeProbe.self)
+            switch probe.type {
+            case "track":
+                value = .track(try single.decode(SpotifyTrack.self))
+            case "artist":
+                value = .artist(try single.decode(SpotifyArtist.self))
+            case "album":
+                value = .album(try single.decode(SpotifyAlbum.self))
+            case "playlist":
+                value = .playlist(try single.decode(SpotifyPlaylist.self))
+            default:
+                throw DecodingError.dataCorruptedError(
+                    in: single,
+                    debugDescription: "Unknown best_match type: \(probe.type)"
+                )
+            }
+        }
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.items) {
+            let entries = try container.decode([TypedItem].self, forKey: .items)
+            guard let first = entries.compactMap(\.value).first else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .items,
+                    in: container,
+                    debugDescription: "Empty best_match.items array"
+                )
+            }
+            self = first
+            return
+        }
+
         let type = try container.decode(String.self, forKey: .type)
         switch type {
         case "track":

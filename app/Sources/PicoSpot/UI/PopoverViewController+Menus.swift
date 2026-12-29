@@ -54,7 +54,7 @@ extension PopoverViewController: NSMenuDelegate {
 
     private func populate(_ menu: NSMenu, row: Int) {
         menu.removeAllItems()
-        guard isSelectableRow(row) else { return }
+        guard !hasStaleSearchRows, isSelectableRow(row) else { return }
         if tableView.selectedRow != row {
             tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }

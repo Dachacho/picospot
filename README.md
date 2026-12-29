@@ -1,69 +1,117 @@
 # PicoSpot
 
-**The lightest standalone native macOS Spotify client.**
+**A 1.6 MB standalone native macOS menu bar Spotify client.**
 
-No Electron. No WebView. No SwiftUI. No official Spotify desktop app running in the background.
-Pure **AppKit (Swift)** frontend + headless **Spotify Soloist** audio engine driven over a local loopback WebSocket.
+No Electron. No WebView. No SwiftUI. No third-party packages. No official Spotify desktop app running in the background.  
+Pure **AppKit (Swift 6)** frontend + headless **Spotify Soloist** audio engine driven over a local loopback WebSocket (`127.0.0.1`).
 
-## Target Performance Budget
+![PicoSpot](design/PicoSpot.png)
 
-| Metric | Official Spotify / Browser | PicoSpot Target |
+## Why PicoSpot?
+
+| Metric | Official Spotify Desktop | PicoSpot (`v0.0.1`, measured) |
 | :--- | :--- | :--- |
-| **Idle RAM (popover closed)** | 500 MB – 1.5 GB | **20 – 35 MB** |
-| **Active Streaming RAM** | 600 MB – 1.5 GB+ | **30 – 45 MB** |
-| **Idle CPU** | 1 – 5% | **~0.0%** |
-| **Streaming CPU** | 3 – 10% | **< 1.0%** |
-| **Cold Start to Menu Bar** | 2 – 5 s | **< 100 ms** |
-| **Release `.app` Size** | ~300+ MB | **10 – 18 MB** |
+| **Release `.app` Size** | ~300+ MB | **1.6 MB** (1.5 MB binary) |
+| **UI Process Idle RAM** | — | **~44 MB** `phys_footprint` (40 MB RSS) |
+| **UI Process Idle CPU** | — | **0.0%** (zero background polling) |
+| **Soloist Audio Engine RAM** | — | **~67 MB** `phys_footprint` |
+| **Combined Footprint (UI + Soloist)** | 500 MB – 1.5 GB+ | **~111 MB** `phys_footprint` (~0.9% CPU) |
+| **Accessibility Permission** | — | **None** (Carbon `RegisterEventHotKey`) |
 
-## Alpha 0.0.1 Quickstart
+> Measured on macOS 15 (Apple Silicon) via `./scripts/bench.sh` with the popover closed after ~20h uptime. Run `./scripts/bench.sh` on your machine to check your own combined PicoSpot + Soloist footprint.
 
-1. **Install the Spotify Soloist binary.** Download a Soloist build for macOS and make it executable, then place it at `~/Library/Application Support/PicoSpot/bin/soloist` (recommended), or install it via Homebrew so it is available as `/opt/homebrew/bin/soloist` or `/usr/local/bin/soloist`:
-   ```bash
-   mkdir -p "$HOME/Library/Application Support/PicoSpot/bin"
-   cp /path/to/soloist "$HOME/Library/Application Support/PicoSpot/bin/soloist"
-   chmod +x "$HOME/Library/Application Support/PicoSpot/bin/soloist"
+## Features
+
+- **Menu bar native (`LSUIElement`):** Zero Dock clutter, translucent macOS popover (`340 × 480 pt`), optional menu bar track title, adaptive album-cover accent tinting.
+- **Instant keyboard control:** Global `⌘⇧Space` toggle with immediate search focus, category filter pills (`All`, `Songs`, `Artists`, `Albums`, `Playlists`), Top Result card, recent searches, and quick hover actions.
+- **Full library navigation:** Home (`Jump Back In` & `Recently Played`), Playlists, Liked Songs, Liked Albums, Up Next queue, Recently Played, plus artist/album/playlist drill-down.
+- **Standalone audio + Spotify Connect:** Plays directly on your Mac via headless Spotify Soloist, acts as a Spotify Connect target, and switches output devices from the player footer.
+- **Native macOS media integration:** Hardware media keys (`F7`/`F8`/`F9`), AirPods controls, Control Center / Lock Screen Now Playing metadata, artwork, and scrubbing.
+- **Strict memory hygiene:** Album artwork downsampled via `ImageIO` (`128 px` Now Playing, `80 px` list rows, 16-entry LRU); search state and non-active thumbnails purged on popover close.
+
+## Requirements (Alpha `0.0.1`)
+
+- **macOS 15+ (Apple Silicon)**
+- **Spotify Premium** account (required by Spotify Soloist and Spotify's Personal Tier Web API)
+- **Official Spotify Soloist binary** (not bundled — Spotify does not permit redistributing Soloist binaries)
+- **Your own Spotify Developer Client ID + Soloist API Key** (free at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard))
+
+## Install (`v0.0.1` Alpha)
+
+### 1. Download PicoSpot
+Download `PicoSpot-v0.0.1-macos-arm64.zip` from [GitHub Releases](https://github.com/Dachacho/picospot/releases), unzip it, and drag `PicoSpot.app` to `/Applications`.
+
+Because alpha releases are **ad-hoc signed** (not notarized with a paid Apple Developer account), clear macOS Gatekeeper quarantine once before first launch:
+
+```bash
+xattr -cr /Applications/PicoSpot.app
+open /Applications/PicoSpot.app
+```
+
+### 2. Install Spotify Soloist
+Download the official macOS Apple Silicon binary from [Spotify Soloist Downloads](https://developer.spotify.com/documentation/soloist/downloads) (docs: [developer.spotify.com/documentation/soloist](https://developer.spotify.com/documentation/soloist)) and place it in PicoSpot's bin folder (or anywhere on `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`):
+
+```bash
+mkdir -p "$HOME/Library/Application Support/PicoSpot/bin"
+cp /path/to/soloist "$HOME/Library/Application Support/PicoSpot/bin/soloist"
+chmod +x "$HOME/Library/Application Support/PicoSpot/bin/soloist"
+```
+
+> **Note:** Spotify Soloist builds have a rolling 90-day expiry window — when Spotify publishes a newer build, replace the `soloist` binary in the same path.
+
+### 3. Connect Spotify & Pair Audio (~2 minutes)
+1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app with Redirect URI:
+   ```text
+   http://127.0.0.1:8898/login
    ```
-2. **Build and mount the app.** Build with `./scripts/build.sh release`, then copy `dist/PicoSpot.app` to `/Applications`. Alpha builds are ad-hoc signed, so bypass Gatekeeper quarantine after copying:
-   ```bash
-   xattr -cr /Applications/PicoSpot.app
-   open /Applications/PicoSpot.app
-   ```
-3. **Configure Spotify Developer credentials and Soloist API key.** In the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), create an app with Redirect URI `http://127.0.0.1:8898/login`, then enter its **Client ID** and a **Soloist API Key** in PicoSpot's first-launch setup form and click **Sign in with Spotify**. A Premium account is required.
-4. **Shortcuts.** Use `⌘⇧Space` from anywhere to toggle the popover / focus setup, `⌘K` to toggle Actions, `↑` / `↓` to move selection, `Return` to activate, `Esc` to dismiss Actions / clear search / go back / close, and `←` to go back from playlist detail. Right-click (or Control-click) the menu bar icon for playback controls, Launch at Login, engine status, reconnect, diagnostics, and sign-out.
+2. Generate a **Spotify Soloist API Key** in the Dashboard.
+3. Paste both your **Client ID** and **Soloist API Key** into PicoSpot's setup screen and click **Sign in with Spotify** (uses OAuth 2.0 PKCE — no Client Secret needed; credentials stay locally in `0600` `~/Library/Application Support/PicoSpot/credentials.json`).
+4. **One-time Connect pairing:** Open Spotify on your phone on the same Wi-Fi and select **PicoSpot** in the Spotify Connect device picker once. After pairing, PicoSpot plays directly on your Mac.
 
-## Prerequisites (macOS Apple Silicon / macOS 15+)
+## Keyboard Shortcuts
 
-- **Spotify Premium** account (required by Spotify Soloist and Spotify's 2026 Personal Tier API).
-- **BYO Spotify Developer Client ID** from [developer.spotify.com](https://developer.spotify.com/dashboard) with Redirect URI `http://127.0.0.1:8898/login` (entered once in PicoSpot's setup view; stored in `~/Library/Application Support/PicoSpot/credentials.json`).
-- **Spotify Soloist API Key** generated from the Spotify Developer Dashboard (entered once in setup; stored alongside the credentials).
-- **Spotify Soloist binary** available at any of:
-  - `~/Library/Application Support/PicoSpot/bin/soloist`
-  - `Contents/Resources/soloist` inside the app bundle
-  - `/opt/homebrew/bin/soloist`, `/usr/local/bin/soloist`, or `~/.local/bin/soloist`
-- **Xcode Command Line Tools / Swift 6+** (`/usr/bin/swift`).
+| Shortcut | Action |
+| :--- | :--- |
+| `⌘⇧Space` | Toggle popover from anywhere & focus search |
+| `⌘1` – `⌘6` | Switch view: Home, Playlists, Liked Songs, Liked Albums, Up Next, Recently Played |
+| `⌘F` | Focus search bar |
+| `⌥←` / `⌥→` | Cycle search filter pills (`All`, `Songs`, `Artists`, `Albums`, `Playlists`) |
+| `↑` / `↓` / `Return` | Navigate and play / open selected row |
+| `Space` | Play / Pause (when search is empty) |
+| `⌘.` / `⌘[` / `⌘]` | Play/Pause, Previous track, Next track |
+| `⌘L` | Like / Unlike current track |
+| `⌘K` | Toggle Actions panel (Volume `←`/`→`, Shuffle, Repeat, Device switcher) |
+| `←` / `Esc` | Back from detail view / progressive dismiss (Actions → Search → Detail → Close) |
+
+Right-click (or Control-click) the menu bar icon for playback controls, menu bar track title toggle, Launch at Login, engine status, reconnect, **Copy Diagnostics**, and sign-out.
 
 ## Architecture
 
-- **`app/`** — Pure AppKit Swift 6 macOS menu bar app (`LSUIElement`, Carbon global hotkey, `MPRemoteCommandCenter`, credential store, `URLSession` Web API).
-  - `EngineBridge` launches the local headless `soloist` process with `-w 127.0.0.1:0`, waits for its `ws.port` file, and drives playback over Soloist's local WebSocket JSON protocol.
-- **`scripts/`** — Release `.app` packager (`build.sh`) and RAM/CPU/footprint benchmark script (`bench.sh`).
+- **`app/Sources/PicoSpot/`** — Pure AppKit Swift 6 menu bar app (`AppDelegate`, `StatusBarController`, Carbon `GlobalHotkeyManager`, `MediaKeyController`, `OAuthPKCEClient`, `KeychainStore`, `SpotifyWebAPIClient`, `EngineBridge`, `ArtworkCache`, and AppKit views).
+- **`EngineBridge`** — Spawns headless `soloist` on loopback `127.0.0.1:0`, passes the Soloist API key over `stdin` (never argv), verifies/cleans stale PIDs, and syncs playback state via WebSocket push events.
+- **`scripts/`** — Verification gate (`check.sh`), mutant schemata runner (`mutate.sh`), `.app` packager (`build.sh`), live E2E (`e2e.sh`), and footprint/CPU benchmarker (`bench.sh`).
 
-## Build, Test & Benchmark
+## Build from Source, Test & Benchmark
+
+Requires Xcode Command Line Tools / Swift 6+ on macOS 15+.
 
 ```bash
-# Run unit + integration tests (real process/WS & credential store)
-(cd app && swift test)
+# Default finish gate: 1 build + full test suite + 100% mutation score
+./scripts/check.sh
 
-# Run mutation tests against core protocol, API, and auth logic
-./scripts/mutate.sh
+# Above + release .app build & <= 18 MB bundle check
+./scripts/check.sh --release
 
-# Run live E2E verification against your real Spotify account & Soloist
-./scripts/e2e.sh
-
-# Build release .app bundle into ./dist/PicoSpot.app
+# Build & ad-hoc sign dist/PicoSpot.app
 ./scripts/build.sh release
 
-# Measure physical footprint, RSS, CPU, and bundle size
+# Live E2E check against your real Spotify Premium account & Soloist
+./scripts/e2e.sh
+
+# Measure physical footprint, RSS, 60s idle CPU, and bundle size
 ./scripts/bench.sh
 ```
+
+## License
+
+[MIT](LICENSE)

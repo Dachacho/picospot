@@ -89,7 +89,7 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
         case .track(let track):
             let isCurrent = currentTrack?.uri == track.uri
             let onPlay: () -> Void = { [weak self] in
-                guard let self else { return }
+                guard let self, !self.hasStaleSearchRows else { return }
                 if self.currentTrack?.uri == track.uri {
                     self.actions.onPlayPause()
                 } else {
@@ -107,8 +107,9 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
         case .artist(let artist):
             let onPlay: (() -> Void)? = artist.spotifyURI.map { uri in
                 { [weak self] in
-                    self?.recordRecentSearch(.artist(artist))
-                    self?.actions.onPlayContext(uri)
+                    guard let self, !self.hasStaleSearchRows else { return }
+                    self.recordRecentSearch(.artist(artist))
+                    self.actions.onPlayContext(uri)
                 }
             }
             cell.configure(
@@ -122,8 +123,9 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
         case .album(let album):
             let onPlay: (() -> Void)? = album.spotifyURI.map { uri in
                 { [weak self] in
-                    self?.recordRecentSearch(.album(album))
-                    self?.actions.onPlayContext(uri)
+                    guard let self, !self.hasStaleSearchRows else { return }
+                    self.recordRecentSearch(.album(album))
+                    self.actions.onPlayContext(uri)
                 }
             }
             cell.configure(
@@ -143,8 +145,9 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
                 artworkURL: isPopoverVisible ? playlist.displayImageURL : nil,
                 cache: artworkCache,
                 onPlay: { [weak self] in
-                    self?.recordRecentSearch(.playlist(playlist))
-                    self?.playPlaylist(playlist)
+                    guard let self, !self.hasStaleSearchRows else { return }
+                    self.recordRecentSearch(.playlist(playlist))
+                    self.playPlaylist(playlist)
                 }
             )
         }
@@ -154,8 +157,14 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
     private func makeTrackRowView(track: SpotifyTrack, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
         let hover = TrackRowView.HoverActions(
             isSaved: isTrackSaved(track),
-            onToggleLike: { [weak self] in self?.toggleLike(for: track) },
-            onAddToQueue: { [weak self] in self?.actions.onAddToQueue(track) },
+            onToggleLike: { [weak self] in
+                guard let self, !self.hasStaleSearchRows else { return }
+                self.toggleLike(for: track)
+            },
+            onAddToQueue: { [weak self] in
+                guard let self, !self.hasStaleSearchRows else { return }
+                self.actions.onAddToQueue(track)
+            },
             onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
         )
         return makeRowView(
@@ -171,7 +180,12 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
     private func makeAlbumRowView(album: SpotifyAlbum, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
         let artist = album.artistNames.isEmpty ? "Album" : album.artistNames
         let hover = TrackRowView.HoverActions(
-            onQuickPlay: album.spotifyURI.map { uri in { [weak self] in self?.actions.onPlayContext(uri) } },
+            onQuickPlay: album.spotifyURI.map { uri in
+                { [weak self] in
+                    guard let self, !self.hasStaleSearchRows else { return }
+                    self.actions.onPlayContext(uri)
+                }
+            },
             onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
         )
         return makeRowView(
@@ -185,7 +199,12 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
 
     private func makeArtistRowView(artist: SpotifyArtist, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
         let hover = TrackRowView.HoverActions(
-            onQuickPlay: artist.spotifyURI.map { uri in { [weak self] in self?.actions.onPlayContext(uri) } },
+            onQuickPlay: artist.spotifyURI.map { uri in
+                { [weak self] in
+                    guard let self, !self.hasStaleSearchRows else { return }
+                    self.actions.onPlayContext(uri)
+                }
+            },
             onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
         )
         return makeRowView(
@@ -199,7 +218,10 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
 
     private func makePlaylistRowView(playlist: SpotifyPlaylist, removeRecent: RecentSearchItem? = nil) -> TrackRowView {
         let hover = TrackRowView.HoverActions(
-            onQuickPlay: { [weak self] in self?.playPlaylist(playlist) },
+            onQuickPlay: { [weak self] in
+                guard let self, !self.hasStaleSearchRows else { return }
+                self.playPlaylist(playlist)
+            },
             onRemoveRecent: removeRecent.map { item in { [weak self] in self?.removeRecentSearch(item) } }
         )
         return makeRowView(
@@ -241,6 +263,10 @@ extension PopoverViewController: NSTableViewDataSource, NSTableViewDelegate {
     }
 
     func updatePrimaryAction() {
+        guard !hasStaleSearchRows else {
+            nowPlaying.setPrimaryAction(nil)
+            return
+        }
         let index = tableView.selectedRow
         guard rows.indices.contains(index) else {
             nowPlaying.setPrimaryAction(nil)

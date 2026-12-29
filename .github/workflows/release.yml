@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify & Publish macOS Release (arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Info.plist version matches tag
+        run: |
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' app/Resources/Info.plist)"
+          if [[ "${PLIST_VER}" != "${{ steps.meta.outputs.version }}" ]]; then
+            echo "Info.plist CFBundleShortVersionString (${PLIST_VER}) does not match tag version (${{ steps.meta.outputs.version }})" >&2
+            exit 1
+          fi
+
+      - name: Run full test, mutation & release build gate
+        run: ./scripts/check.sh --release
+
+      - name: Package zip and SHA256 checksum
+        id: pkg
+        run: |
+          ASSET="PicoSpot-${{ steps.meta.outputs.tag }}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/PicoSpot.app "dist/${ASSET}"
+          (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
+          BUNDLE_SIZE="$(du -sh dist/PicoSpot.app | awk '{print $1}')"
+          ZIP_SIZE="$(du -sh "dist/${ASSET}" | awk '{print $1}')"
+          SHA256="$(awk '{print $1}' "dist/${ASSET}.sha256")"
+          echo "asset=${ASSET}" >> "$GITHUB_OUTPUT"
+          echo "bundle_size=${BUNDLE_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "zip_size=${ZIP_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ASSET="${{ steps.pkg.outputs.asset }}"
+          NOTES_FILE="dist/release-notes.md"
+          sed 's/^          //' > "${NOTES_FILE}" <<EOF
+          ## PicoSpot ${TAG} (macOS 15+ · Apple Silicon)
+
+          Pure **AppKit (Swift 6)** standalone macOS menu bar Spotify client — no Electron, no WebView, no SwiftUI.
+
+          - **App bundle size:** ${{ steps.pkg.outputs.bundle_size }} (\`${ASSET}\`: ${{ steps.pkg.outputs.zip_size }})
+          - **SHA-256:** \`${{ steps.pkg.outputs.sha256 }}\`
+
+          ### Install
+          1. Download and unzip \`${ASSET}\`, then move \`PicoSpot.app\` to \`/Applications\`.
+          2. This build is ad-hoc signed (not notarized with Apple). Clear quarantine once before first launch:
+             \`\`\`bash
+             xattr -cr /Applications/PicoSpot.app
+             open /Applications/PicoSpot.app
+             \`\`\`
+          3. Install the official **Spotify Soloist** binary for macOS Apple Silicon from [Spotify Soloist Downloads](https://developer.spotify.com/documentation/soloist/downloads) into \`~/Library/Application Support/PicoSpot/bin/soloist\` (or Homebrew PATH).
+          4. Create a Spotify Developer app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) with Redirect URI \`http://127.0.0.1:8898/login\`, paste your **Client ID** and **Soloist API Key** into PicoSpot's setup form, and pair once via Spotify Connect on your phone.
+
+          See [README.md](https://github.com/${{ github.repository }}#readme) for full setup, shortcuts, and benchmarks.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${ASSET}" "dist/${ASSET}.sha256" --clobber
+            gh release edit "${TAG}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" "dist/${ASSET}" "dist/${ASSET}.sha256" \
+              --title "PicoSpot ${TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              --prerelease
+          fi

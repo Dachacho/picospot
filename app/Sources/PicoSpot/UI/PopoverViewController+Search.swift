@@ -3,6 +3,14 @@ import AppKit
 // MARK: Search
 
 extension PopoverViewController {
+    /// True while a new search query is in flight (or failed) and the visible rows
+    /// still belong to an earlier query or library view.
+    var hasStaleSearchRows: Bool {
+        guard isSearching else { return false }
+        guard let result = activeSearchResult else { return true }
+        return SearchStore.normalizedKey(result.query) != SearchStore.normalizedKey(currentSearchQuery)
+    }
+
     func updateSearchControlsVisibility() {
         let hasText = !searchField.stringValue.isEmpty
         let showRecentButton = !hasText && !recentSearchesStore.items.isEmpty
@@ -111,6 +119,7 @@ extension PopoverViewController {
 
         // Keep prior rows visible at dimmed opacity while the new query loads.
         scrollView.alphaValue = rows.isEmpty ? 1.0 : 0.55
+        updatePrimaryAction()
         if rows.isEmpty {
             if searchDebounceInterval == .zero {
                 isSearchingStatusVisible = true
@@ -157,6 +166,7 @@ extension PopoverViewController {
                 self.isSearchingStatusVisible = false
                 self.searchFailed = true
                 self.scrollView.alphaValue = 1.0
+                self.updatePrimaryAction()
                 if self.isSearching {
                     let presented = ErrorPresenter.present(error)
                     self.showError(presented.message, actionTitle: "Retry") { [weak self] in
