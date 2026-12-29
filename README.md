@@ -5,6 +5,12 @@
 No Electron. No WebView. No SwiftUI. No third-party packages. No official Spotify desktop app running in the background.  
 Pure **AppKit (Swift 6)** frontend + headless **Spotify Soloist** audio engine driven over a local loopback WebSocket (`127.0.0.1`).
 
+```bash
+brew install --cask --no-quarantine dachacho/tap/picospot
+```
+
+> macOS 15+ (Apple Silicon) · Spotify Premium · Also available as a direct download on [GitHub Releases](https://github.com/Dachacho/picospot/releases) · See [Install & Setup](#install-v001-alpha) below for the one-time Soloist + Client ID setup.
+
 ![PicoSpot](design/PicoSpot.png)
 
 ## Why PicoSpot?
