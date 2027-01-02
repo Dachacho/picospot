@@ -196,4 +196,22 @@ import Testing
         #expect(clientField.focusRingType != .none)
         #expect(secureField.focusRingType != .none)
     }
+
+    @Test func soloistInstallButtonInvokesCallback() throws {
+        let (defaults, suite) = makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let setup = OnboardingViewController(defaults: defaults)
+        setup.loadViewIfNeeded()
+        let view = setup.view
+        let installButton = try #require(view.descendant(NSButton.self) { $0.title == "Install Binary…" })
+        let downloadButton = try #require(view.descendant(NSButton.self) { $0.title == "Get Soloist ↗" })
+        #expect(!installButton.isHidden)
+        #expect(!downloadButton.isHidden)
+
+        var installs = 0
+        setup.onInstallSoloist = { installs += 1 }
+        installButton.performClick(nil)
+        #expect(installs == 1)
+    }
 }

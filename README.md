@@ -9,13 +9,13 @@ Pure **AppKit (Swift 6)** frontend + headless **Spotify Soloist** audio engine d
 brew install --cask --no-quarantine dachacho/tap/picospot
 ```
 
-> macOS 15+ (Apple Silicon) · Spotify Premium · Also available as a direct download on [GitHub Releases](https://github.com/Dachacho/picospot/releases) · See [Install & Setup](#install-v001-alpha) below for the one-time Soloist + Client ID setup.
+> macOS 15+ (Apple Silicon) · Spotify Premium · Also available as a direct download on [GitHub Releases](https://github.com/Dachacho/picospot/releases) · See [Install & Setup](#install-v002-alpha) below for the one-time Soloist + Client ID setup.
 
 ![PicoSpot](design/PicoSpot.png)
 
 ## Why PicoSpot?
 
-| Metric | Official Spotify Desktop | PicoSpot (`v0.0.1`, measured) |
+| Metric | Official Spotify Desktop | PicoSpot (`v0.0.2`, measured) |
 | :--- | :--- | :--- |
 | **Release `.app` Size** | ~300+ MB | **1.6 MB** (1.5 MB binary) |
 | **UI Process Idle RAM** | — | **~44 MB** `phys_footprint` (40 MB RSS) |
@@ -35,14 +35,14 @@ brew install --cask --no-quarantine dachacho/tap/picospot
 - **Native macOS media integration:** Hardware media keys (`F7`/`F8`/`F9`), AirPods controls, Control Center / Lock Screen Now Playing metadata, artwork, and scrubbing.
 - **Strict memory hygiene:** Album artwork downsampled via `ImageIO` (`128 px` Now Playing, `80 px` list rows, 16-entry LRU); search state and non-active thumbnails purged on popover close.
 
-## Requirements (Alpha `0.0.1`)
+## Requirements (Alpha `0.0.2`)
 
 - **macOS 15+ (Apple Silicon)**
 - **Spotify Premium** account (required by Spotify Soloist and Spotify's Personal Tier Web API)
-- **Official Spotify Soloist binary** (not bundled — Spotify does not permit redistributing Soloist binaries)
+- **Official Spotify Soloist binary** (not bundled — Spotify does not permit redistributing Soloist binaries; PicoSpot installs it for you via an in-app file picker)
 - **Your own Spotify Developer Client ID + Soloist API Key** (free at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard))
 
-## Install (`v0.0.1` Alpha)
+## Install (`v0.0.2` Alpha)
 
 ### 1. Install PicoSpot
 
@@ -53,7 +53,7 @@ open /Applications/PicoSpot.app
 ```
 
 **Option B — Manual download:**  
-Download `PicoSpot-v0.0.1-macos-arm64.zip` from [GitHub Releases](https://github.com/Dachacho/picospot/releases), unzip it, and drag `PicoSpot.app` to `/Applications`.
+Download `PicoSpot-v0.0.2-macos-arm64.zip` from [GitHub Releases](https://github.com/Dachacho/picospot/releases), unzip it, and drag `PicoSpot.app` to `/Applications`.
 
 Because alpha releases are **ad-hoc signed** (not notarized with a paid Apple Developer account), clear macOS Gatekeeper quarantine once before first launch if you installed manually:
 
@@ -62,16 +62,11 @@ xattr -cr /Applications/PicoSpot.app
 open /Applications/PicoSpot.app
 ```
 
-### 2. Install Spotify Soloist
-Download the official macOS Apple Silicon binary from [Spotify Soloist Downloads](https://developer.spotify.com/documentation/soloist/downloads) (docs: [developer.spotify.com/documentation/soloist](https://developer.spotify.com/documentation/soloist)) and place it in PicoSpot's bin folder (or anywhere on `/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`):
+### 2. Install Spotify Soloist (No Terminal Needed)
+1. Download the official macOS Apple Silicon build from [Spotify Soloist Downloads](https://developer.spotify.com/documentation/soloist/downloads) (or click **Get Soloist ↗** right inside PicoSpot's setup screen).
+2. Click **Install Binary…** in PicoSpot's setup screen (or right-click the menu bar icon → **Install / Update Soloist…**) and select the downloaded `soloist` binary or `.tar.gz`/`.zip` archive. PicoSpot automatically unpacks it, strips quarantine, sets executable permissions, and installs it to `~/Library/Application Support/PicoSpot/bin/soloist`.
 
-```bash
-mkdir -p "$HOME/Library/Application Support/PicoSpot/bin"
-cp /path/to/soloist "$HOME/Library/Application Support/PicoSpot/bin/soloist"
-chmod +x "$HOME/Library/Application Support/PicoSpot/bin/soloist"
-```
-
-> **Note:** Spotify Soloist builds have a rolling 90-day expiry window — when Spotify publishes a newer build, replace the `soloist` binary in the same path.
+> **Note:** Spotify Soloist builds have a rolling 90-day expiry window — when Spotify publishes a newer build, use **Install / Update Soloist…** from the menu bar to swap it in one click.
 
 ### 3. Connect Spotify & Pair Audio (~2 minutes)
 1. Open the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) and create an app with Redirect URI:

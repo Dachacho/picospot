@@ -16,6 +16,7 @@ struct PopoverActions {
     var onToggleLike: () -> Void
     var onSettings: () -> Void
     var onSetSoloistKey: () -> Void = {}
+    var onInstallSoloist: () -> Void = {}
     var onAddToQueue: (SpotifyTrack) -> Void = { _ in }
     var onLikeTrack: (SpotifyTrack, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
     var onUnlikeTrack: (SpotifyTrack, @escaping (Bool) -> Void) -> Void = { _, completion in completion(true) }
@@ -563,6 +564,9 @@ final class PopoverViewController: NSViewController {
         }
         onboardingVC.onCancelSignIn = { [weak self] in
             self?.actions.onCancelSignIn()
+        }
+        onboardingVC.onInstallSoloist = { [weak self] in
+            self?.actions.onInstallSoloist()
         }
     }
 

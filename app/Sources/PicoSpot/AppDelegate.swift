@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusBar.onCopyDiagnostics = { [weak self] in self?.copyDiagnostics() }
         statusBar.onReconnectEngine = { [weak self] in self?.reconnectEngine() }
         statusBar.onSetSoloistKey = { [weak self] in self?.promptForSoloistAPIKey() }
+        statusBar.onInstallSoloist = { [weak self] in self?.promptToInstallSoloist() }
         statusBar.onSignOut = { [weak self] in self?.forceSignOut(message: nil, preserveClientID: false) }
         statusBar.onSignInAgain = { [weak self] in
             guard let self else { return }
@@ -209,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             onToggleLike: { [weak self] in self?.toggleLike() },
             onSettings: { [weak self] in self?.statusBar.showMenu() },
             onSetSoloistKey: { [weak self] in self?.promptForSoloistAPIKey() },
+            onInstallSoloist: { [weak self] in self?.promptToInstallSoloist() },
             onAddToQueue: { [weak self] in self?.addToQueue($0) },
             onLikeTrack: { [weak self] track, completion in
                 guard let self else { completion(false); return }
@@ -335,7 +337,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 popoverVC.clearPersistentNotice()
                 return
             }
-            if isSignedIn, soloistFound {
+            if isSignedIn, !soloistFound {
+                popoverVC.showPersistentNotice(message, actionTitle: "Install…") { [weak self] in
+                    self?.promptToInstallSoloist()
+                }
+            } else if isSignedIn, soloistFound {
                 popoverVC.showPersistentNotice(message, actionTitle: "Reconnect") { [weak self] in
                     self?.reconnectEngine()
                 }
@@ -385,6 +391,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             statusBar.setEngineState(.idle)
             engineNotice = .needsKey
             showEngineNotice()
+        }
+    }
+
+    private func promptToInstallSoloist() {
+        NSApp.activate()
+        let panel = NSOpenPanel()
+        panel.title = "Select Spotify Soloist Binary or Archive"
+        panel.message = "Choose the downloaded `soloist` binary (or .tar.gz / .zip archive) from developer.spotify.com/documentation/soloist/downloads."
+        panel.prompt = "Install Soloist"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let selectedURL = panel.url else { return }
+
+        do {
+            let wasConnected = engine?.isConnected == true
+            if wasConnected {
+                disconnectEngine()
+            }
+            _ = try SoloistInstaller.install(from: selectedURL)
+            popoverVC.setSoloistBinaryMissing(false)
+            statusBar.setEngineState(.idle)
+            if isSignedIn {
+                engineNotice = nil
+                showEngineNotice()
+                if popover.isShown {
+                    popoverVC.showToast("Soloist installed", autoDismissSeconds: 2.2)
+                }
+                Task { [weak self] in
+                    await self?.startSoloistIfConfigured()
+                }
+            } else {
+                popoverVC.showOnboardingError("")
+            }
+        } catch {
+            let message = error.localizedDescription
+            if isSignedIn {
+                popoverVC.showError(message)
+            } else {
+                popoverVC.showOnboardingError(message)
+            }
         }
     }
 

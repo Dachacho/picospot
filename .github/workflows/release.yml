@@ -76,14 +76,23 @@ jobs:
           - **SHA-256:** \`${{ steps.pkg.outputs.sha256 }}\`
 
           ### Install
+          **Homebrew (recommended):**
+          \`\`\`bash
+          brew install --cask --no-quarantine dachacho/tap/picospot
+          open /Applications/PicoSpot.app
+          \`\`\`
+
+          **Manual download:**
           1. Download and unzip \`${ASSET}\`, then move \`PicoSpot.app\` to \`/Applications\`.
           2. This build is ad-hoc signed (not notarized with Apple). Clear quarantine once before first launch:
              \`\`\`bash
              xattr -cr /Applications/PicoSpot.app
              open /Applications/PicoSpot.app
              \`\`\`
-          3. Install the official **Spotify Soloist** binary for macOS Apple Silicon from [Spotify Soloist Downloads](https://developer.spotify.com/documentation/soloist/downloads) into \`~/Library/Application Support/PicoSpot/bin/soloist\` (or Homebrew PATH).
-          4. Create a Spotify Developer app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) with Redirect URI \`http://127.0.0.1:8898/login\`, paste your **Client ID** and **Soloist API Key** into PicoSpot's setup form, and pair once via Spotify Connect on your phone.
+
+          ### Setup
+          1. Download the official **Spotify Soloist** binary for macOS Apple Silicon from [Spotify Soloist Downloads](https://developer.spotify.com/documentation/soloist/downloads), then click **Install Binary…** in PicoSpot's setup screen (or right-click the menu bar icon → **Install / Update Soloist…**) — no Terminal needed.
+          2. Create a Spotify Developer app at [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) with Redirect URI \`http://127.0.0.1:8898/login\`, paste your **Client ID** and **Soloist API Key**, and pair once via Spotify Connect on your phone.
 
           See [README.md](https://github.com/${{ github.repository }}#readme) for full setup, shortcuts, and benchmarks.
           EOF

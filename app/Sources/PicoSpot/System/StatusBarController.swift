@@ -17,6 +17,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
     var onSetSoloistKey: (() -> Void)?
+    var onInstallSoloist: (() -> Void)?
     var onReconnectEngine: (() -> Void)?
     var onCopyDiagnostics: (() -> Void)?
     var onSignOut: (() -> Void)?
@@ -42,6 +43,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let engineStatusItem = NSMenuItem()
     private let reconnectEngineItem = NSMenuItem()
     private let soloistKeyItem = NSMenuItem()
+    private let installSoloistItem = NSMenuItem()
     private let copyDiagnosticsItem = NSMenuItem()
     private let signOutItem = NSMenuItem()
     private let versionItem = NSMenuItem()
@@ -168,6 +170,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         soloistKeyItem.action = #selector(setSoloistKeyAction)
         menu.addItem(soloistKeyItem)
 
+        installSoloistItem.title = "Install / Update Soloist…"
+        installSoloistItem.target = self
+        installSoloistItem.action = #selector(installSoloistAction)
+        menu.addItem(installSoloistItem)
+
         menu.addItem(.separator())
 
         copyDiagnosticsItem.title = "Copy Diagnostics"
@@ -212,6 +219,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         engineStatusItem.title = "Audio Engine: \(engineStatus)"
         reconnectEngineItem.isEnabled = true
         soloistKeyItem.isEnabled = true
+        installSoloistItem.isEnabled = true
         copyDiagnosticsItem.isEnabled = true
         signOutItem.isEnabled = isSignedIn
         aboutItem.isEnabled = true
@@ -561,6 +569,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func setSoloistKeyAction() {
         onSetSoloistKey?()
+    }
+
+    @objc private func installSoloistAction() {
+        onInstallSoloist?()
     }
 
     @objc private func copyDiagnosticsAction() {

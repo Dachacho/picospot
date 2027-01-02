@@ -211,6 +211,7 @@ struct StatusBarAndHotkeyTests {
         controller.updateNowPlaying(title: "Song", artist: "Artist")
 
         #expect(controller.menuItemTitles.contains("Play in PicoSpot"))
+        #expect(controller.menuItemTitles.contains("Install / Update Soloist…"))
         #expect(controller.menuItemTitles.contains("About PicoSpot"))
         #expect(!controller.menuItemTitles.contains("Sign In Again…"))
 

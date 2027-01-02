@@ -6,6 +6,7 @@ import AppKit
 final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
     var onSignIn: ((String, String) -> Void)?
     var onCancelSignIn: (() -> Void)?
+    var onInstallSoloist: (() -> Void)?
 
     static let clientIDDraftKey = "onboardingClientIDDraft"
 
@@ -30,6 +31,8 @@ final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
     private let clientIDField = NSTextField()
 
     private let soloistKeyHeading = NSTextField(labelWithString: "Soloist API Key")
+    private let downloadSoloistButton = NSButton(title: "Get Soloist ↗", target: nil, action: nil)
+    private let installSoloistButton = NSButton(title: "Install Binary…", target: nil, action: nil)
     private let soloistKeyField = NSSecureTextField()
     private let soloistHintLabel = NSTextField(labelWithString: "Add a key to play music directly on this Mac.")
 
@@ -126,8 +129,34 @@ final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
 
         soloistKeyHeading.font = .systemFont(ofSize: 11.5, weight: .medium)
         soloistKeyHeading.textColor = PicoSpotTheme.secondaryText
-        soloistKeyHeading.frame = NSRect(x: 19, y: 268, width: 302, height: 15)
+        soloistKeyHeading.frame = NSRect(x: 19, y: 268, width: 104, height: 15)
         root.addSubview(soloistKeyHeading)
+
+        downloadSoloistButton.isBordered = false
+        downloadSoloistButton.alignment = .right
+        downloadSoloistButton.attributedTitle = NSAttributedString(
+            string: "Get Soloist ↗",
+            attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                         .foregroundColor: PicoSpotTheme.secondaryText]
+        )
+        downloadSoloistButton.target = self
+        downloadSoloistButton.action = #selector(openSoloistDownloads)
+        downloadSoloistButton.toolTip = "Download official Spotify Soloist binary"
+        downloadSoloistButton.frame = NSRect(x: 132, y: 267, width: 82, height: 17)
+        root.addSubview(downloadSoloistButton)
+
+        installSoloistButton.isBordered = false
+        installSoloistButton.alignment = .right
+        installSoloistButton.attributedTitle = NSAttributedString(
+            string: "Install Binary…",
+            attributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                         .foregroundColor: PicoSpotTheme.fallbackAccent]
+        )
+        installSoloistButton.target = self
+        installSoloistButton.action = #selector(installSoloistClicked)
+        installSoloistButton.toolTip = "Select downloaded soloist binary or archive to install automatically"
+        installSoloistButton.frame = NSRect(x: 220, y: 267, width: 101, height: 17)
+        root.addSubview(installSoloistButton)
 
         addField(soloistKeyField, label: soloistKeyHeading, placeholder: "Optional for sign-in", y: 286)
 
@@ -223,7 +252,7 @@ final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
 
     func setSoloistBinaryMissing(_ missing: Bool) {
         if missing {
-            showError("Soloist binary missing. Place it at ~/Library/Application Support/PicoSpot/bin/soloist or install via Homebrew.")
+            showError("Soloist binary missing. Click Get Soloist ↗ then Install Binary… to set up audio.")
         } else {
             showError("")
         }
@@ -289,6 +318,14 @@ final class OnboardingViewController: NSViewController, NSTextFieldDelegate {
         if let url = URL(string: "https://developer.spotify.com/dashboard") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func openSoloistDownloads() {
+        NSWorkspace.shared.open(SoloistInstaller.downloadsPageURL)
+    }
+
+    @objc private func installSoloistClicked() {
+        onInstallSoloist?()
     }
 
     @objc private func copyRedirectURI() {
